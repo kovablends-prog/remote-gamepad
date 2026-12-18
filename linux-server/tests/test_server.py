@@ -60,11 +60,27 @@ class FakeUInput:
         self.phys = phys
         self.uniq = uniq
         self.writes = []       # list of (events_tuple, syn_bool)
+        self._pending = []     # events queued until syn()
         self.closed = False
         self.device = types.SimpleNamespace(path="/dev/input/event99")
 
-    def write(self, *events, syn=True):
-        self.writes.append((events, syn))
+    def write(self, *args, syn=True):
+        # Real evdev writes one event at a time: write(etype, code, value).
+        # Accept the legacy batched form write((etype, code, value), ...) too.
+        if len(args) == 1 and isinstance(args[0], tuple) and len(args[0]) == 3 \
+                and not isinstance(args[0][0], tuple):
+            self._pending.append(args[0])
+        elif len(args) == 3:
+            self._pending.append((args[0], args[1], args[2]))
+        else:
+            for item in args:
+                if isinstance(item, tuple):
+                    self._pending.append(item)
+
+    def syn(self):
+        if self._pending:
+            self.writes.append((tuple(self._pending), True))
+            self._pending = []
 
     def close(self):
         self.closed = True

@@ -367,16 +367,12 @@ class VirtualGamepad:
                 if (changed >> bit) & 1:
                     events.append((e.EV_KEY, key_code, 1 if (buttons >> bit) & 1 else 0))
             self._last_buttons = buttons
-            self._pressed_keys = [code for code in self.key_map.values() if (buttons >> self._bit_for(code)) & 1]
+            self._pressed_keys = [code for bit, code in self.key_map.items() if (buttons >> bit) & 1]
 
         if events:
-            self.ui.write(*events, syn=True)
-
-    def _bit_for(self, code: int) -> int:
-        for bit, key_code in self.key_map.items():
-            if key_code == code:
-                return bit
-        return -1
+            for event in events:
+                self.ui.write(*event)
+            self.ui.syn()
 
     def reset(self, force: bool = False) -> None:
         """Center all axes and release all buttons (used on disconnect)."""
@@ -398,7 +394,9 @@ class VirtualGamepad:
         self._last_buttons = 0
         self._pressed_keys = []
         if events:
-            self.ui.write(*events, syn=True)
+            for event in events:
+                self.ui.write(*event)
+            self.ui.syn()
 
     def device_node(self) -> Optional[str]:
         try:
@@ -564,7 +562,7 @@ class RemoteGamepadServer:
                 self.client[0], self.client[1], self.packet_rate, age * 1000.0)
         else:
             link = "waiting for controller (discovery UDP %d)" % self.discovery_port
-        return "PC %s | UDP %d | %s | rumble ctrl UDP %d | Ctrl+C to quit" % (
+        return "PC %s | UDP %d | %s | rumble ctrl UDP %d | Ctrl+C to stop" % (
             ips, self.data_port, link, self.control_port)
 
     def _print_status(self, force: bool = False) -> None:
