@@ -1,0 +1,737 @@
+#!/usr/bin/env python3
+"""Remote Gamepad receiver for Linux (Linux Mint / Ubuntu).
+
+Turns UDP packets from the Remote Gamepad phone app into a real virtual
+gamepad through Linux uinput. The virtual device is exposed as an
+Xbox 360 style controller (Microsoft X-Box 360 pad).
+
+Packets (little-endian):
+    data   (18 bytes): <IhhhhhhBB  -> buttons, lx, ly, rx, ry, tilt_x, tilt_y, lt, rt
+    rumble  (6 bytes): <HHH       -> weak, strong, duration_ms (server -> phone)
+
+Ports:
+    5555/UDP  controller data + ping/pong
+    5556/UDP  auto-discovery ("RGPING" -> "RGPONG {json}", periodic "RGPBCN {json}" beacon)
+    5557/UDP  local control channel, text command: "RUMBLE <weak> <strong> <ms>"
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+PROTOCOL_VERSION = "1.0.0"
+DATA_PORT = 5555
+DISCOVERY_PORT = 5556
+CONTROL_PORT = 5557
+PACKET_FORMAT = "<IhhhhhhBB"
+PACKET_SIZE = struct.calcsize(PACKET_FORMAT)  # 18
+RUMBLE_FORMAT = "<HHH"
+RUMBLE_SIZE = struct.calcsize(RUMBLE_FORMAT)  # 6
+DISCONNECT_TIMEOUT = 0.5  # seconds without packets before a reset
+PING = b"RGPING"
+PONG_PREFIX = "RGPONG "
+BEACON_PREFIX = "RGPBCN "
+VIRTUAL_NAME = "Microsoft X-Box 360 pad (Remote Gamepad)"
+XBOX_VENDOR = 0x045E
+XBOX_PRODUCT = 0x028E
+
+# Button bits in the uint32 bitmask (shared with the Flutter app).
+BTN_A = 0
+BTN_B = 1
+BTN_X = 2
+BTN_Y = 3
+BTN_LB = 4
+BTN_RB = 5
+BTN_LT = 6       # LT click
+BTN_RT = 7       # RT click
+BTN_BACK = 8
+BTN_START = 9
+BTN_GUIDE = 10
+BTN_L3 = 11
+BTN_R3 = 12
+BTN_DPAD_UP = 13
+BTN_DPAD_DOWN = 14
+BTN_DPAD_LEFT = 15
+BTN_DPAD_RIGHT = 16
+BTN_HORN = 17
+BTN_LIGHTS = 18
+BTN_WIPERS = 19
+BTN_GEAR_UP = 20
+BTN_GEAR_DOWN = 21
+BTN_FLAPS_UP = 22
+BTN_FLAPS_DOWN = 23
+BTN_LANDING_GEAR = 24
+BTN_AIRBRAKE = 25
+BTN_CRUISE = 26
+BTN_HANDBRAKE = 27
+BTN_NITRO = 28
+BTN_CAMERA = 29
+BTN_RELOAD = 30
+BTN_SPECIAL = 31
+
+# Standard Xbox 360 buttons -> evdev key codes (names resolved lazily).
+_XBOX_KEY_NAMES: Dict[int, str] = {
+    BTN_A: "BTN_SOUTH",
+    BTN_B: "BTN_EAST",
+    BTN_X: "BTN_WEST",
+    BTN_Y: "BTN_NORTH",
+    BTN_LB: "BTN_TL",
+    BTN_RB: "BTN_TR",
+    BTN_LT: "BTN_TL2",
+    BTN_RT: "BTN_TR2",
+    BTN_BACK: "BTN_SELECT",
+    BTN_START: "BTN_START",
+    BTN_GUIDE: "BTN_MODE",
+    BTN_L3: "BTN_THUMBL",
+    BTN_R3: "BTN_THUMBR",
+    BTN_DPAD_UP: "BTN_DPAD_UP",
+    BTN_DPAD_DOWN: "BTN_DPAD_DOWN",
+    BTN_DPAD_LEFT: "BTN_DPAD_LEFT",
+    BTN_DPAD_RIGHT: "BTN_DPAD_RIGHT",
+}
+# Simulation buttons 17..31 -> BTN_TRIGGER_HAPPY1..15 (usable as joystick buttons 13..27).
+for _bit in range(BTN_HORN, BTN_SPECIAL + 1):
+    _XBOX_KEY_NAMES[_bit] = "BTN_TRIGGER_HAPPY%d" % (_bit - BTN_HORN + 1)
+
+
+@dataclass
+class GamepadState:
+    """One decoded 18-byte controller packet."""
+
+    buttons: int = 0
+    lx: int = 0
+    ly: int = 0
+    rx: int = 0
+    ry: int = 0
+    tilt_x: int = 0
+    tilt_y: int = 0
+    lt: int = 0
+    rt: int = 0
+
+
+def decode_packet(data: bytes) -> GamepadState:
+    """Decode a 18-byte little-endian controller packet."""
+    if len(data) != PACKET_SIZE:
+        raise ValueError("expected %d bytes, got %d" % (PACKET_SIZE, len(data)))
+    fields = struct.unpack(PACKET_FORMAT, data)
+    return GamepadState(*fields)
+
+
+def encode_packet(state: GamepadState) -> bytes:
+    """Encode a controller state (used by tests and tools)."""
+    return struct.pack(
+        PACKET_FORMAT,
+        state.buttons & 0xFFFFFFFF,
+        _i16(state.lx),
+        _i16(state.ly),
+        _i16(state.rx),
+        _i16(state.ry),
+        _i16(state.tilt_x),
+        _i16(state.tilt_y),
+        _u8(state.lt),
+        _u8(state.rt),
+    )
+
+
+def encode_rumble(weak: int, strong: int, duration_ms: int) -> bytes:
+    """Rumble packet sent to the phone (weak, strong, duration in ms)."""
+    return struct.pack(
+        RUMBLE_FORMAT,
+        max(0, min(65535, int(weak))),
+        max(0, min(65535, int(strong))),
+        max(0, min(65535, int(duration_ms))),
+    )
+
+
+def decode_rumble(data: bytes) -> Tuple[int, int, int]:
+    if len(data) != RUMBLE_SIZE:
+        raise ValueError("expected %d bytes, got %d" % (RUMBLE_SIZE, len(data)))
+    weak, strong, duration_ms = struct.unpack(RUMBLE_FORMAT, data)
+    return weak, strong, duration_ms
+
+
+def _i16(value: float) -> int:
+    return max(-32768, min(32767, int(round(value))))
+
+
+def _u8(value: float) -> int:
+    return max(0, min(255, int(round(value))))
+
+
+def clamp(value: float, low: float, high: float) -> float:
+    return low if value < low else high if value > high else value
+
+
+def apply_deadzone(x: float, y: float, deadzone: float) -> Tuple[float, float]:
+    """Radial deadzone with rescaling so the full output range stays usable."""
+    deadzone = clamp(deadzone, 0.0, 0.95)
+    magnitude = (x * x + y * y) ** 0.5
+    if magnitude <= deadzone or magnitude == 0.0:
+        return 0.0, 0.0
+    direction_x, direction_y = x / magnitude, y / magnitude
+    scaled = (min(magnitude, 1.0) - deadzone) / (1.0 - deadzone)
+    scaled = clamp(scaled, 0.0, 1.0)
+    return clamp(direction_x * scaled, -1.0, 1.0), clamp(direction_y * scaled, -1.0, 1.0)
+
+
+def compute_axes(state: GamepadState, deadzone: float, trigger_deadzone: float,
+                 tilt_blend: float = 0.0, tilt_target: str = "rx_ry") -> Dict[str, int]:
+    """Convert a phone packet into evdev axis values.
+
+    Returns ABS_X, ABS_Y (left stick), ABS_RX, ABS_RY (right stick),
+    ABS_Z (LT), ABS_RZ (RT). Sticks are -32768..32767, triggers 0..255.
+    """
+    lx, ly = apply_deadzone(state.lx / 32767.0, state.ly / 32767.0, deadzone)
+    rx, ry = apply_deadzone(state.rx / 32767.0, state.ry / 32767.0, deadzone)
+
+    tilt_blend = clamp(tilt_blend, 0.0, 1.0)
+    if tilt_blend > 0.0:
+        tx = clamp(state.tilt_x / 32767.0, -1.0, 1.0) * tilt_blend
+        ty = clamp(state.tilt_y / 32767.0, -1.0, 1.0) * tilt_blend
+        if tilt_target == "lx_ly":
+            lx, ly = clamp(lx + tx, -1.0, 1.0), clamp(ly + ty, -1.0, 1.0)
+        else:
+            rx, ry = clamp(rx + tx, -1.0, 1.0), clamp(ry + ty, -1.0, 1.0)
+
+    def axis(value: float) -> int:
+        return _i16(value * 32767.0)
+
+    trigger_floor = int(clamp(trigger_deadzone, 0.0, 1.0) * 255)
+    lt = 0 if state.lt <= trigger_floor else int(state.lt)
+    rt = 0 if state.rt <= trigger_floor else int(state.rt)
+
+    return {
+        "ABS_X": axis(lx),
+        "ABS_Y": axis(ly),
+        "ABS_RX": axis(rx),
+        "ABS_RY": axis(ry),
+        "ABS_Z": _u8(lt),
+        "ABS_RZ": _u8(rt),
+    }
+
+
+def pressed_button_bits(buttons: int) -> List[int]:
+    return [bit for bit in sorted(_XBOX_KEY_NAMES) if (buttons >> bit) & 1]
+
+
+def get_local_ipv4_addresses() -> List[str]:
+    """Best-effort list of this computer's LAN IPv4 addresses."""
+    found: List[str] = []
+
+    def add(ip: str) -> None:
+        if ip and not ip.startswith("127.") and ip != "0.0.0.0" and ip not in found:
+            found.append(ip)
+
+    try:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.connect(("8.8.8.8", 80))
+            add(probe.getsockname()[0])
+        finally:
+            probe.close()
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add(info[4][0])
+    except OSError:
+        pass
+    return found
+
+
+def broadcast_addresses(local_ips: List[str]) -> List[str]:
+    targets = ["255.255.255.255"]
+    for ip in local_ips:
+        parts = ip.split(".")
+        if len(parts) == 4:
+            targets.append(".".join(parts[:3] + ["255"]))
+    return targets
+
+
+def make_discovery_payload(local_ips: List[str], data_port: int, name: str) -> bytes:
+    payload = {
+        "name": name,
+        "hostname": socket.gethostname(),
+        "ip": local_ips[0] if local_ips else None,
+        "ips": local_ips,
+        "port": data_port,
+        "version": PROTOCOL_VERSION,
+        "device": "Xbox 360 gamepad (uinput)",
+    }
+    return (PONG_PREFIX + json.dumps(payload, separators=(",", ":"))).encode("utf-8")
+
+
+def load_evdev():
+    """Import python-evdev with a helpful error when it is missing."""
+    try:
+        from evdev import AbsInfo, UInput, ecodes as e  # type: ignore
+    except Exception as exc:  # pragma: no cover - depends on the machine
+        raise SystemExit(
+            "Remote Gamepad needs python3-evdev.\n"
+            "Install it with: sudo apt install python3-evdev\n"
+            "Details: %s" % exc
+        )
+    return e, UInput, AbsInfo
+
+
+class VirtualGamepad:
+    """Xbox 360 style virtual gamepad backed by Linux uinput."""
+
+    STICK_AXES = ("ABS_X", "ABS_Y", "ABS_RX", "ABS_RY")
+    TRIGGER_AXES = ("ABS_Z", "ABS_RZ")
+
+    def __init__(self, name: str = VIRTUAL_NAME, deadzone: float = 0.08,
+                 trigger_deadzone: float = 0.04, tilt_blend: float = 0.0,
+                 tilt_target: str = "rx_ry", uinput_factory=None, ecodes=None,
+                 abs_info_cls=None):
+        self.name = name
+        self.deadzone = deadzone
+        self.trigger_deadzone = trigger_deadzone
+        self.tilt_blend = tilt_blend
+        self.tilt_target = tilt_target
+        self._pressed_keys: List[int] = []
+        self._last_axes: Dict[str, int] = {}
+        self._last_buttons = 0
+        self.closed = False
+
+        if uinput_factory is None:
+            e, UInput, AbsInfo = load_evdev()
+        else:
+            e, UInput, AbsInfo = ecodes, uinput_factory, abs_info_cls
+
+        self.e = e
+        self.key_map: Dict[int, int] = {}
+        for bit, key_name in _XBOX_KEY_NAMES.items():
+            code = getattr(e, key_name, None)
+            if code is not None:
+                self.key_map[bit] = code
+        self.axis_codes: Dict[str, int] = {
+            name: getattr(e, name) for name in self.STICK_AXES + self.TRIGGER_AXES
+        }
+        self._axis_code_to_name = {code: name for name, code in self.axis_codes.items()}
+
+        keys = sorted(set(self.key_map.values()))
+        abs_events = [
+            (self.axis_codes[name], AbsInfo(0, -32768, 32767, 16, 128, 0))
+            for name in self.STICK_AXES
+        ] + [
+            (self.axis_codes[name], AbsInfo(0, 0, 255, 0, 0, 0))
+            for name in self.TRIGGER_AXES
+        ]
+        # Only pass keyword arguments that this python-evdev version supports.
+        # python-evdev 1.x has "uniq"; 2.x removed it and uses "max_effects".
+        import inspect
+        params = inspect.signature(UInput.__init__).parameters
+        kwargs = dict(
+            events={e.EV_KEY: keys, e.EV_ABS: abs_events},
+            name=name,
+            vendor=XBOX_VENDOR,
+            product=XBOX_PRODUCT,
+            version=0x0114,
+            bustype=e.BUS_USB,
+            phys="remote-gamepad/0",
+        )
+        if "uniq" in params:
+            kwargs["uniq"] = ""
+        self.ui = UInput(**kwargs)
+        self.reset(force=True)
+
+    # -- state updates -----------------------------------------------------
+    def update(self, state: GamepadState) -> None:
+        """Apply one controller packet to the virtual gamepad."""
+        if self.closed:
+            return
+        e = self.e
+        axes = compute_axes(state, self.deadzone, self.trigger_deadzone,
+                            self.tilt_blend, self.tilt_target)
+        events = []
+        for name in self.STICK_AXES + self.TRIGGER_AXES:
+            value = axes[name]
+            if self._last_axes.get(name) != value:
+                self._last_axes[name] = value
+                events.append((e.EV_ABS, self.axis_codes[name], value))
+
+        buttons = state.buttons & 0xFFFFFFFF
+        changed = buttons ^ self._last_buttons
+        if changed:
+            for bit, key_code in self.key_map.items():
+                if (changed >> bit) & 1:
+                    events.append((e.EV_KEY, key_code, 1 if (buttons >> bit) & 1 else 0))
+            self._last_buttons = buttons
+            self._pressed_keys = [code for code in self.key_map.values() if (buttons >> self._bit_for(code)) & 1]
+
+        if events:
+            self.ui.write(*events, syn=True)
+
+    def _bit_for(self, code: int) -> int:
+        for bit, key_code in self.key_map.items():
+            if key_code == code:
+                return bit
+        return -1
+
+    def reset(self, force: bool = False) -> None:
+        """Center all axes and release all buttons (used on disconnect)."""
+        if self.closed:
+            return
+        e = self.e
+        events = []
+        for name in self.STICK_AXES + self.TRIGGER_AXES:
+            if force or name not in self._last_axes or self._last_axes[name] != 0:
+                events.append((e.EV_ABS, self.axis_codes[name], 0))
+            self._last_axes[name] = 0
+        for code in self._pressed_keys:
+            events.append((e.EV_KEY, code, 0))
+        # Release anything that might still be held according to _last_buttons.
+        if self._last_buttons:
+            for bit, code in self.key_map.items():
+                if (self._last_buttons >> bit) & 1 and code not in self._pressed_keys:
+                    events.append((e.EV_KEY, code, 0))
+        self._last_buttons = 0
+        self._pressed_keys = []
+        if events:
+            self.ui.write(*events, syn=True)
+
+    def device_node(self) -> Optional[str]:
+        try:
+            device = getattr(self.ui, "device", None)
+            path = getattr(device, "path", None)
+            return path if isinstance(path, str) else None
+        except Exception:
+            return None
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        try:
+            self.reset()
+        finally:
+            self.closed = True
+            try:
+                self.ui.close()
+            except Exception:
+                pass
+
+
+class RemoteGamepadServer:
+    """UDP server: receives phone packets, feeds uinput, handles discovery."""
+
+    def __init__(self, gamepad: VirtualGamepad, data_port: int = DATA_PORT,
+                 discovery_port: int = DISCOVERY_PORT, control_port: int = CONTROL_PORT,
+                 discovery: bool = True, beacon: bool = True, verbose: bool = False,
+                 name: Optional[str] = None):
+        self.gamepad = gamepad
+        self.data_port = data_port
+        self.discovery_port = discovery_port
+        self.control_port = control_port
+        self.discovery_enabled = discovery
+        self.beacon_enabled = beacon
+        self.verbose = verbose
+        self.name = name or socket.gethostname()
+        self.local_ips = get_local_ipv4_addresses()
+        self.running = False
+
+        self.client: Optional[Tuple[str, int]] = None
+        self.last_packet = 0.0
+        self.connected_at = 0.0
+        self.packet_count = 0
+        self.packet_rate = 0.0
+        self._rate_window_start = time.monotonic()
+        self._rate_window_count = 0
+        self._last_beacon = 0.0
+        self._last_status = 0.0
+        self._last_status_text = ""
+        self._last_ping_reply = 0.0
+
+        self.data_sock = self._bind_udp(data_port)
+        self.disc_sock = self._bind_udp(discovery_port, broadcast=True) if discovery else None
+        self.ctrl_sock = self._bind_udp(control_port, local_only=True) if control_port else None
+
+    @staticmethod
+    def _bind_udp(port: int, broadcast: bool = False, local_only: bool = False) -> socket.socket:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if broadcast:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.bind(("127.0.0.1" if local_only else "0.0.0.0", port))
+        sock.setblocking(False)
+        return sock
+
+    # -- discovery ---------------------------------------------------------
+    def _send_beacon(self) -> None:
+        if not self.disc_sock:
+            return
+        payload = make_discovery_payload(self.local_ips, self.data_port, self.name)
+        beacon = payload.replace(PONG_PREFIX.encode(), BEACON_PREFIX.encode(), 1)
+        for target in broadcast_addresses(self.local_ips):
+            try:
+                self.disc_sock.sendto(beacon, (target, self.discovery_port))
+            except OSError:
+                pass
+
+    def _handle_discovery(self, data: bytes, addr: Tuple[str, int]) -> None:
+        if data.startswith(PING) or data.startswith(b"RGPBCN"):
+            # Ignore our own beacons echoed back.
+            if data.startswith(b"RGPBCN") and addr[0] in self.local_ips:
+                return
+            reply = make_discovery_payload(self.local_ips, self.data_port, self.name)
+            try:
+                if self.disc_sock:
+                    self.disc_sock.sendto(reply, addr)
+            except OSError:
+                pass
+
+    # -- data --------------------------------------------------------------
+    def _handle_data(self, data: bytes, addr: Tuple[str, int], now: float) -> None:
+        if data.startswith(PING):
+            # Latency probe from the connected phone (also valid before connecting).
+            try:
+                self.data_sock.sendto(PONG_PREFIX.encode() + b"{}", addr)
+            except OSError:
+                pass
+            return
+        if len(data) != PACKET_SIZE:
+            if self.verbose:
+                self._log("Ignored %d-byte packet from %s:%d" % (len(data), addr[0], addr[1]))
+            return
+        try:
+            state = decode_packet(data)
+        except ValueError:
+            return
+
+        is_new = self.client != addr
+        if is_new:
+            if self.client is not None:
+                self.gamepad.reset()
+            self.client = addr
+            self.connected_at = now
+            self.packet_count = 0
+            self._rate_window_start = now
+            self._rate_window_count = 0
+            self._log("Connected: %s:%d" % addr)
+        self.last_packet = now
+        self.packet_count += 1
+        self._rate_window_count += 1
+        self.gamepad.update(state)
+
+    def _handle_control(self, data: bytes) -> None:
+        text = data.decode("utf-8", "replace").strip()
+        if text.upper().startswith("RUMBLE"):
+            parts = text.split()
+            weak = int(parts[1]) if len(parts) > 1 else 30000
+            strong = int(parts[2]) if len(parts) > 2 else 30000
+            duration = int(parts[3]) if len(parts) > 3 else 300
+            self.send_rumble(weak, strong, duration)
+        elif text.upper() == "STATUS":
+            self._print_status(force=True)
+
+    def send_rumble(self, weak: int = 30000, strong: int = 30000, duration_ms: int = 300) -> bool:
+        """Send a rumble packet to the currently connected phone."""
+        if not self.client:
+            self._log("Rumble skipped: no phone connected")
+            return False
+        try:
+            self.data_sock.sendto(encode_rumble(weak, strong, duration_ms), self.client)
+            self._log("Rumble sent to %s:%d (weak=%d strong=%d %dms)" % (self.client[0], self.client[1], weak, strong, duration_ms))
+            return True
+        except OSError as exc:
+            self._log("Rumble send failed: %s" % exc)
+            return False
+
+    # -- main loop ---------------------------------------------------------
+    def _log(self, message: str) -> None:
+        # Clear the status line before printing a log line.
+        if sys.stdout.isatty():
+            sys.stdout.write("\r" + " " * max(len(self._last_status_text), 10) + "\r")
+        print("[Remote Gamepad] " + message, flush=True)
+        self._last_status_text = ""
+
+    def _status_text(self, now: float) -> str:
+        ips = ", ".join(self.local_ips) if self.local_ips else "no LAN address found"
+        if self.client:
+            age = now - self.last_packet
+            seconds = max(0.001, now - self._rate_window_start)
+            self.packet_rate = self._rate_window_count / seconds
+            link = "CONNECTED %s:%d  %.0f pkt/s  last packet %.0f ms ago" % (
+                self.client[0], self.client[1], self.packet_rate, age * 1000.0)
+        else:
+            link = "waiting for controller (discovery UDP %d)" % self.discovery_port
+        return "PC %s | UDP %d | %s | rumble ctrl UDP %d | Ctrl+C to quit" % (
+            ips, self.data_port, link, self.control_port)
+
+    def _print_status(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and now - self._last_status < 0.5:
+            return
+        self._last_status = now
+        text = self._status_text(now)
+        if sys.stdout.isatty():
+            pad = max(0, len(self._last_status_text) - len(text))
+            sys.stdout.write("\r" + text + " " * pad)
+            sys.stdout.flush()
+        elif text != self._last_status_text:
+            print(text, flush=True)
+        self._last_status_text = text
+
+    def tick(self, now: float) -> None:
+        """Periodic work: refresh rate window, disconnect timeout, beacon, status."""
+        if self.client and now - self.last_packet > DISCONNECT_TIMEOUT:
+            self.gamepad.reset()
+            self._log("Disconnected: %s:%d timed out (%.0f ms). Axes centered, buttons released." % (
+                self.client[0], self.client[1], (now - self.last_packet) * 1000.0))
+            self.client = None
+            self.packet_rate = 0.0
+        # Roll the rate window even when no packets arrive so the rate drops to 0.
+        if now - self._rate_window_start >= 1.0:
+            elapsed = now - self._rate_window_start
+            self.packet_rate = self._rate_window_count / max(0.001, elapsed)
+            self._rate_window_start = now
+            self._rate_window_count = 0
+        if self.disc_sock and self.beacon_enabled and now - self._last_beacon >= 2.0:
+            self._last_beacon = now
+            self._send_beacon()
+        self._print_status()
+
+    def run(self) -> None:
+        self.running = True
+        print("Remote Gamepad server %s" % PROTOCOL_VERSION, flush=True)
+        print("Virtual gamepad: %s%s" % (
+            self.gamepad.name,
+            " (%s)" % self.gamepad.device_node() if self.gamepad.device_node() else ""), flush=True)
+        for ip in self.local_ips:
+            print("PC address: %s   (phone: auto-discover, or enter this IP)" % ip, flush=True)
+        print("Listening: data UDP %d, discovery UDP %d, rumble control UDP %d" % (
+            self.data_port, self.discovery_port, self.control_port), flush=True)
+        self._log("Ready. Press Ctrl+C to stop.")
+        self._last_beacon = 0.0
+        try:
+            while self.running:
+                socks = [self.data_sock]
+                if self.disc_sock:
+                    socks.append(self.disc_sock)
+                if self.ctrl_sock:
+                    socks.append(self.ctrl_sock)
+                try:
+                    readable, _, _ = select.select(socks, [], [], 0.02)
+                except (OSError, ValueError):
+                    break
+                now = time.monotonic()
+                for sock in readable:
+                    while True:
+                        try:
+                            data, addr = sock.recvfrom(2048)
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            break
+                        if sock is self.data_sock:
+                            self._handle_data(data, addr, time.monotonic())
+                        elif sock is self.disc_sock:
+                            self._handle_discovery(data, addr)
+                        elif sock is self.ctrl_sock:
+                            try:
+                                self._handle_control(data)
+                            except Exception as exc:  # keep the server alive
+                                self._log("Bad control command: %s" % exc)
+                self.tick(time.monotonic())
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.shutdown()
+
+    def shutdown(self) -> None:
+        self.running = False
+        if sys.stdout.isatty():
+            sys.stdout.write("\n")
+        self._log("Stopping: centering axes and releasing buttons.")
+        self.gamepad.close()
+        for sock in (self.data_sock, self.disc_sock, self.ctrl_sock):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="remotegamepad-server",
+        description="Receive Remote Gamepad phone input and expose a virtual Xbox 360 gamepad.")
+    parser.add_argument("--port", type=int, default=DATA_PORT, help="UDP data port (default 5555)")
+    parser.add_argument("--discovery-port", type=int, default=DISCOVERY_PORT, help="UDP discovery port (default 5556)")
+    parser.add_argument("--control-port", type=int, default=CONTROL_PORT, help="local rumble control UDP port (default 5557, 0 disables)")
+    parser.add_argument("--deadzone", type=float, default=0.08, help="stick deadzone 0..0.9 (default 0.08)")
+    parser.add_argument("--trigger-deadzone", type=float, default=0.04, help="trigger deadzone 0..0.9 (default 0.04)")
+    parser.add_argument("--tilt-blend", type=float, default=0.0, help="blend phone tilt into a stick, 0..1 (default 0 = off)")
+    parser.add_argument("--tilt-target", choices=("rx_ry", "lx_ly"), default="rx_ry", help="stick that receives the tilt blend")
+    parser.add_argument("--name", default=socket.gethostname(), help="name shown to the phone during discovery")
+    parser.add_argument("--no-discovery", action="store_true", help="disable UDP discovery")
+    parser.add_argument("--no-beacon", action="store_true", help="do not broadcast discovery beacons")
+    parser.add_argument("--test-rumble", nargs=3, type=int, metavar=("WEAK", "STRONG", "MS"),
+                        help="send a rumble packet to the connected phone, then continue")
+    parser.add_argument("--check", action="store_true", help="print environment info and exit (no uinput device created)")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    if args.check:
+        print("remote-gamepad server %s" % PROTOCOL_VERSION)
+        print("local IPv4: %s" % (", ".join(get_local_ipv4_addresses()) or "none"))
+        print("packet: %s (%d bytes)" % (PACKET_FORMAT, PACKET_SIZE))
+        try:
+            import evdev  # type: ignore
+            print("python3-evdev: %s" % getattr(evdev, "__version__", "installed"))
+        except Exception as exc:
+            print("python3-evdev: MISSING (%s)" % exc)
+        return 0
+
+    if args.deadzone < 0 or args.deadzone >= 0.9:
+        print("--deadzone must be between 0 and 0.9", file=sys.stderr)
+        return 2
+    if not (0.0 <= args.tilt_blend <= 1.0):
+        print("--tilt-blend must be between 0 and 1", file=sys.stderr)
+        return 2
+
+    gamepad = VirtualGamepad(deadzone=args.deadzone, trigger_deadzone=args.trigger_deadzone,
+                             tilt_blend=args.tilt_blend, tilt_target=args.tilt_target)
+    server = RemoteGamepadServer(
+        gamepad,
+        data_port=args.port,
+        discovery_port=args.discovery_port,
+        control_port=args.control_port,
+        discovery=not args.no_discovery,
+        beacon=not args.no_beacon,
+        name=args.name,
+    )
+
+    def _stop(_signum, _frame):
+        server.running = False
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    if args.test_rumble:
+        def _rumble_later():
+            time.sleep(2.0)
+            while server.running and not server.client:
+                time.sleep(0.1)
+            if server.running:
+                server.send_rumble(*args.test_rumble)
+        import threading
+        threading.Thread(target=_rumble_later, daemon=True).start()
+
+    server.run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
