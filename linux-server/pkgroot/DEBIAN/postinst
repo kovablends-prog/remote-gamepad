@@ -1,0 +1,36 @@
+#!/bin/sh
+# postinst: load uinput, reload udev rules and give desktop users access.
+set -e
+
+# 1. Make sure the uinput kernel module is loaded (and at every boot).
+modprobe uinput >/dev/null 2>&1 || true
+if [ -d /etc/modules-load.d ]; then
+    echo "uinput" > /etc/modules-load.d/remotegamepad.conf
+fi
+
+# 2. Reload udev rules so /dev/uinput is group input, mode 0660.
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules >/dev/null 2>&1 || true
+    udevadm trigger --name-match=uinput >/dev/null 2>&1 || true
+    udevadm settle >/dev/null 2>&1 || true
+fi
+
+# 3. Add regular human users (UID 1000..59999) to the "input" group.
+if getent group input >/dev/null 2>&1; then
+    for user in $(awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /etc/passwd); do
+        if id -nG "$user" 2>/dev/null | tr ' ' '\n' | grep -qx input; then
+            continue
+        fi
+        if command -v usermod >/dev/null 2>&1; then
+            usermod -a -G input "$user" >/dev/null 2>&1 || true
+        elif command -v adduser >/dev/null 2>&1; then
+            adduser "$user" input >/dev/null 2>&1 || true
+        fi
+        echo "Remote Gamepad: added user '$user' to the 'input' group."
+        echo "Remote Gamepad: log out and back in so the new group applies."
+    done
+fi
+
+echo "Remote Gamepad installed. Start it from the application menu (Remote Gamepad Server)"
+echo "or run: remotegamepad-server"
+exit 0

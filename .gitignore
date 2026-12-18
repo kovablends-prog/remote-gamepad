@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.pyc
+
+# Debian build staging (the .deb itself is kept)
+linux-server/build/
+
+# Editors / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/
