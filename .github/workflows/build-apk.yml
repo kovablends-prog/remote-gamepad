@@ -57,6 +57,7 @@ jobs:
         run: |
           python3 -m unittest discover -s linux-server/tests -v
           chmod +x linux-server/build-deb.sh
+          (cd linux-server && ./build-deb.sh)
           ls -lh linux-server/*.deb
 
       - name: Collect artifacts
