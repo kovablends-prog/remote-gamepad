@@ -1,0 +1,585 @@
+#!/usr/bin/env python3
+"""Remote Gamepad desktop app for Linux Mint (GTK 3).
+
+The window starts the receiver for you. It shows the PC address, shows
+when the phone connects, and has a button to test rumble. If the system
+does not let the user write to /dev/uinput, the window explains it and
+has a "Fix access" button (asks for the admin password one time).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+from typing import Dict, List, Optional
+
+SERVER_BIN = "/usr/bin/remotegamepad-server"
+FIX_HELPER = "/usr/lib/remotegamepad/fix-permission"
+UINPUT_DEV = "/dev/uinput"
+RUMBLE_PORT = 5557
+RUMBLE_COMMAND = b"RUMBLE 15000 45000 400"
+
+ADDRESS_RE = re.compile(r"^PC address:\s*([0-9.]+)")
+CONNECTED_RE = re.compile(r"CONNECTED\s+([0-9.]+):\d+\s+(\d+)\s+pkt/s")
+
+try:
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    HAVE_GTK = True
+except Exception:  # pragma: no cover - tests run without GTK
+    Gdk = GLib = Gtk = None  # type: ignore[assignment]
+    HAVE_GTK = False
+
+
+# -- logic without GTK (also used by the unit tests) ----------------------
+
+def check_uinput() -> Optional[str]:
+    """Return None when /dev/uinput can be opened for writing, else a reason."""
+    if not os.path.exists(UINPUT_DEV):
+        return "missing"
+    try:
+        fd = os.open(UINPUT_DEV, os.O_WRONLY)
+        os.close(fd)
+        return None
+    except PermissionError:
+        return "permission"
+    except OSError:
+        return "permission"
+
+
+def new_state() -> Dict[str, object]:
+    return {
+        "connected": False,
+        "ips": [],
+        "addr": "",
+        "rate": 0,
+        "lines": [],
+        "problem": "",
+    }
+
+
+def update_state_from_line(state: Dict[str, object], line: str) -> None:
+    """Update the app state from one line of server output."""
+    lines: List[str] = state["lines"]  # type: ignore[assignment]
+    lines.append(line)
+    del lines[:-300]
+
+    match = ADDRESS_RE.match(line)
+    if match:
+        ips: List[str] = state["ips"]  # type: ignore[assignment]
+        if match.group(1) not in ips:
+            ips.append(match.group(1))
+
+    if line.startswith("[Remote Gamepad] Connected:"):
+        state["connected"] = True
+    elif line.startswith("[Remote Gamepad] Disconnected:"):
+        state["connected"] = False
+        state["addr"] = ""
+        state["rate"] = 0
+
+    match = CONNECTED_RE.search(line)
+    if match:
+        state["connected"] = True
+        state["addr"] = match.group(1)
+        state["rate"] = int(match.group(2))
+    elif "waiting for controller" in line:
+        state["connected"] = False
+        state["addr"] = ""
+        state["rate"] = 0
+
+    if "cannot be opened for writing" in line or "Permission denied" in line:
+        state["problem"] = "permission"
+    elif "ModuleNotFoundError" in line and "evdev" in line:
+        state["problem"] = "evdev"
+    elif "python3-evdev" in line and "needs" in line:
+        state["problem"] = "evdev"
+
+
+# -- GTK 3 window ---------------------------------------------------------
+
+if HAVE_GTK:
+
+    CSS = b"""
+    window { background-color: #14161b; }
+    label { color: #e8eaf0; }
+    .title { font-size: 22px; font-weight: 700; }
+    .subtitle { font-size: 12px; color: #9aa3b2; }
+    .card { background-color: #1e222b; border-radius: 12px; padding: 14px; }
+    .status-big { font-size: 19px; font-weight: 600; }
+    .status-ok { color: #4ade80; }
+    .status-wait { color: #fbbf24; }
+    .status-off { color: #9aa3b2; }
+    .addr { font-size: 26px; font-weight: 700; }
+    .hint { font-size: 12px; color: #9aa3b2; }
+    .warn { background-color: #4a1f1f; border-radius: 10px; padding: 12px; }
+    .warn label { color: #fecaca; }
+    button.big { padding: 10px 20px; font-size: 15px; font-weight: 600; }
+    button.start { background-color: #16a34a; color: #ffffff; }
+    button.stop { background-color: #b91c1c; color: #ffffff; }
+    button.rumble { padding: 10px 18px; font-weight: 600; }
+    textview { background-color: #0f1115; color: #c7ccd6; }
+    """
+
+    def _set_class(widget, name: str, enabled: bool) -> None:
+        context = widget.get_style_context()
+        if enabled:
+            context.add_class(name)
+        else:
+            context.remove_class(name)
+
+    def _card(spacing: int = 6) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing)
+        box.get_style_context().add_class("card")
+        return box
+
+    class AppWindow(Gtk.Window):
+        def __init__(self) -> None:
+            super().__init__(title="Remote Gamepad")
+            self.set_default_size(580, 600)
+            self.set_border_width(16)
+
+            self.proc: Optional[subprocess.Popen] = None
+            self.state: Dict[str, object] = new_state()
+            self._fix_running = False
+
+            provider = Gtk.CssProvider()
+            provider.load_from_data(CSS)
+            screen = Gdk.Screen.get_default()
+            if screen is not None:
+                Gtk.StyleContext.add_provider_for_screen(
+                    screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+                )
+
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            self.add(outer)
+
+            outer.pack_start(self._build_header(), False, False, 0)
+            self.warn_box = self._build_warn_box()
+            outer.pack_start(self.warn_box, False, False, 0)
+            outer.pack_start(self._build_status_card(), False, False, 0)
+            outer.pack_start(self._build_address_card(), False, False, 0)
+            outer.pack_start(self._build_buttons(), False, False, 0)
+            outer.pack_start(self._build_log(), True, True, 0)
+
+            self.connect("delete-event", self.on_delete)
+            self.show_all()
+            self.warn_box.hide()
+            self.refresh_state()
+            GLib.idle_add(self.boot)
+
+        # -- construction --------------------------------------------------
+        def _build_header(self) -> Gtk.Box:
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            title = Gtk.Label(label="Remote Gamepad")
+            title.set_xalign(0)
+            title.get_style_context().add_class("title")
+            subtitle = Gtk.Label(
+                label="Use your phone as an Xbox 360 gamepad on this PC."
+            )
+            subtitle.set_xalign(0)
+            subtitle.get_style_context().add_class("subtitle")
+            box.pack_start(title, False, False, 0)
+            box.pack_start(subtitle, False, False, 0)
+            return box
+
+        def _build_warn_box(self) -> Gtk.Box:
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            box.get_style_context().add_class("warn")
+            self.warn_label = Gtk.Label(label="")
+            self.warn_label.set_xalign(0)
+            self.warn_label.set_line_wrap(True)
+            self.warn_label.set_max_width_chars(48)
+            self.warn_label.set_hexpand(True)
+            self.fix_btn = Gtk.Button(label="Fix access")
+            self.fix_btn.set_valign(Gtk.Align.CENTER)
+            self.fix_btn.connect("clicked", self.on_fix)
+            box.pack_start(self.warn_label, True, True, 0)
+            box.pack_start(self.fix_btn, False, False, 0)
+            return box
+
+        def _build_status_card(self) -> Gtk.Box:
+            card = _card()
+            self.status_label = Gtk.Label(label="Starting...")
+            self.status_label.set_xalign(0)
+            self.status_label.get_style_context().add_class("status-big")
+            self.detail_label = Gtk.Label(label="")
+            self.detail_label.set_xalign(0)
+            self.detail_label.set_line_wrap(True)
+            self.detail_label.set_max_width_chars(56)
+            self.detail_label.get_style_context().add_class("hint")
+            card.pack_start(self.status_label, False, False, 0)
+            card.pack_start(self.detail_label, False, False, 0)
+            return card
+
+        def _build_address_card(self) -> Gtk.Box:
+            card = _card()
+            head = Gtk.Label(label="PC ADDRESS - type this IP in the phone app")
+            head.set_xalign(0)
+            head.get_style_context().add_class("hint")
+            self.addr_label = Gtk.Label(label="-")
+            self.addr_label.set_xalign(0)
+            self.addr_label.set_selectable(True)
+            self.addr_label.get_style_context().add_class("addr")
+            hint = Gtk.Label(
+                label="On the same Wi-Fi, the phone also finds this PC by itself."
+            )
+            hint.set_xalign(0)
+            hint.set_line_wrap(True)
+            hint.set_max_width_chars(56)
+            hint.get_style_context().add_class("hint")
+            card.pack_start(head, False, False, 0)
+            card.pack_start(self.addr_label, False, False, 0)
+            card.pack_start(hint, False, False, 0)
+            return card
+
+        def _build_buttons(self) -> Gtk.Box:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            self.toggle_btn = Gtk.Button(label="Start server")
+            self.toggle_btn.get_style_context().add_class("big")
+            self.toggle_btn.connect("clicked", self.on_toggle)
+            self.rumble_btn = Gtk.Button(label="Test rumble")
+            self.rumble_btn.get_style_context().add_class("rumble")
+            self.rumble_btn.connect("clicked", self.on_rumble)
+            self.rumble_btn.set_sensitive(False)
+            row.pack_start(self.toggle_btn, True, True, 0)
+            row.pack_start(self.rumble_btn, False, False, 0)
+            return row
+
+        def _build_log(self) -> Gtk.ScrolledWindow:
+            scrolled = Gtk.ScrolledWindow()
+            scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+            scrolled.set_min_content_height(130)
+            scrolled.set_vexpand(True)
+            self.log_view = Gtk.TextView()
+            self.log_view.set_editable(False)
+            self.log_view.set_cursor_visible(False)
+            self.log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+            self.log_view.set_monospace(True)
+            self.log_view.set_left_margin(6)
+            self.log_view.set_right_margin(6)
+            self.log_view.set_top_margin(4)
+            self.log_view.set_bottom_margin(4)
+            self.log_buffer = self.log_view.get_buffer()
+            scrolled.add(self.log_view)
+            return scrolled
+
+        # -- server process ------------------------------------------------
+        def running(self) -> bool:
+            return self.proc is not None and self.proc.poll() is None
+
+        def boot(self) -> bool:
+            reason = check_uinput()
+            if reason:
+                self.show_problem(reason)
+                self.refresh_state()
+            else:
+                self.hide_problem()
+                self.start_server()
+            return False
+
+        def start_server(self) -> None:
+            if self.running():
+                return
+            reason = check_uinput()
+            if reason:
+                self.show_problem(reason)
+                self.refresh_state()
+                return
+            self.hide_problem()
+            self.state = new_state()
+            self.log_buffer.set_text("")
+            proc = subprocess.Popen(
+                [sys.executable, "-u", SERVER_BIN],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+            self.proc = proc
+            threading.Thread(
+                target=self._read_output, args=(proc,), daemon=True
+            ).start()
+            self.refresh_state()
+
+        def stop_server(self) -> None:
+            proc = self.proc
+            self.proc = None
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                threading.Thread(
+                    target=self._wait_and_kill, args=(proc,), daemon=True
+                ).start()
+            self.refresh_state()
+
+        @staticmethod
+        def _wait_and_kill(proc: subprocess.Popen) -> None:
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+        def _read_output(self, proc: subprocess.Popen) -> None:
+            try:
+                if proc.stdout is not None:
+                    for raw in proc.stdout:
+                        line = raw.rstrip("\r\n")
+                        GLib.idle_add(self.on_line, line, proc)
+            finally:
+                code = proc.wait()
+                GLib.idle_add(self.on_exit, code, proc)
+
+        def on_line(self, line: str, proc: subprocess.Popen) -> bool:
+            if proc is not self.proc:
+                return False
+            update_state_from_line(self.state, line)
+            self.append_log(line)
+            problem = str(self.state.get("problem") or "")
+            if problem in ("permission", "evdev"):
+                self.show_problem(problem)
+            self.refresh_state()
+            return False
+
+        def on_exit(self, code: int, proc: subprocess.Popen) -> bool:
+            if proc is not self.proc:
+                return False
+            self.proc = None
+            self.append_log("--- server stopped (exit code %s) ---" % code)
+            if not self.state.get("problem"):
+                self.state["connected"] = False
+            self.refresh_state()
+            return False
+
+        # -- UI updates ----------------------------------------------------
+        def append_log(self, line: str) -> None:
+            text = line
+            if text.startswith("[Remote Gamepad] "):
+                text = text[len("[Remote Gamepad] "):]
+            self.log_buffer.insert(self.log_buffer.get_end_iter(), text + "\n")
+            self.log_view.scroll_to_iter(
+                self.log_buffer.get_end_iter(), 0.0, False, 0.0, 0.0
+            )
+
+        def refresh_state(self) -> None:
+            connected = bool(self.state.get("connected"))
+            running = self.running()
+            ips = list(self.state.get("ips") or [])
+            self.addr_label.set_text("  /  ".join(ips) if ips else "-")
+
+            if connected and running:
+                addr = str(self.state.get("addr") or "phone")
+                rate = int(self.state.get("rate") or 0)
+                self.status_label.set_text("Phone connected")
+                if rate:
+                    self.detail_label.set_text(
+                        "Phone %s  -  %d packets each second." % (addr, rate)
+                    )
+                else:
+                    self.detail_label.set_text("Phone %s." % addr)
+                _set_class(self.status_label, "status-ok", True)
+                _set_class(self.status_label, "status-wait", False)
+                _set_class(self.status_label, "status-off", False)
+                self.rumble_btn.set_sensitive(True)
+            elif running:
+                self.status_label.set_text("Waiting for phone")
+                self.detail_label.set_text(
+                    "Open the Remote Gamepad app on your phone. "
+                    "Keep the phone and this PC on the same Wi-Fi."
+                )
+                _set_class(self.status_label, "status-ok", False)
+                _set_class(self.status_label, "status-wait", True)
+                _set_class(self.status_label, "status-off", False)
+                self.rumble_btn.set_sensitive(False)
+            else:
+                self.status_label.set_text("Server stopped")
+                self.detail_label.set_text(
+                    "Click Start server to run it again."
+                )
+                _set_class(self.status_label, "status-ok", False)
+                _set_class(self.status_label, "status-wait", False)
+                _set_class(self.status_label, "status-off", True)
+                self.rumble_btn.set_sensitive(False)
+
+            if running:
+                self.toggle_btn.set_label("Stop server")
+                _set_class(self.toggle_btn, "start", False)
+                _set_class(self.toggle_btn, "stop", True)
+            else:
+                self.toggle_btn.set_label("Start server")
+                _set_class(self.toggle_btn, "start", True)
+                _set_class(self.toggle_btn, "stop", False)
+
+        def show_problem(self, reason: str, extra: str = "") -> None:
+            can_fix = False
+            if reason == "permission":
+                text = (
+                    "This app cannot open /dev/uinput for writing. "
+                    "That device lets it make the virtual gamepad.\n"
+                    "Click Fix access and type your password. "
+                    "A restart of the PC also fixes it."
+                )
+                can_fix = True
+            elif reason == "missing":
+                text = (
+                    "The uinput module is not loaded, so /dev/uinput is missing.\n"
+                    "Click Fix access and type your password."
+                )
+                can_fix = True
+            elif reason == "evdev":
+                text = (
+                    "The server needs the python3-evdev package. "
+                    "Open a terminal and run: sudo apt install python3-evdev"
+                )
+            else:
+                text = "The server stopped with an error. Read the messages below."
+            if extra:
+                text = text + "\n" + extra
+            if can_fix and self._fix_command() is None:
+                text = text + (
+                    "\nOpen a terminal and run: sudo remotegamepad-fix-permission"
+                )
+                can_fix = False
+            self.warn_label.set_text(text)
+            self.fix_btn.set_visible(can_fix)
+            self.fix_btn.set_sensitive(not self._fix_running)
+            self.warn_box.show_all()
+            self.warn_box.set_visible(True)
+            self.warn_box.queue_resize()
+
+        def hide_problem(self) -> None:
+            if not self._fix_running:
+                self.warn_box.hide()
+
+        # -- buttons -------------------------------------------------------
+        def on_toggle(self, _button) -> None:
+            if self.running():
+                self.stop_server()
+            else:
+                self.start_server()
+
+        def on_rumble(self, _button) -> None:
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                try:
+                    sock.sendto(RUMBLE_COMMAND, ("127.0.0.1", RUMBLE_PORT))
+                finally:
+                    sock.close()
+                self.append_log(
+                    "--- rumble test sent. Turn on Game rumble in the phone settings. ---"
+                )
+            except OSError as exc:
+                self.append_log("--- rumble test failed: %s ---" % exc)
+
+        @staticmethod
+        def _fix_command() -> Optional[List[str]]:
+            if os.path.exists(FIX_HELPER) and shutil.which("pkexec"):
+                return ["pkexec", FIX_HELPER]
+            return None
+
+        def on_fix(self, _button) -> None:
+            if self._fix_running:
+                return
+            cmd = self._fix_command()
+            text = self.warn_label.get_text()
+            if cmd is None:
+                text = (
+                    "Open a terminal and run: sudo remotegamepad-fix-permission"
+                )
+                self.warn_label.set_text(text)
+                self.fix_btn.set_visible(False)
+                return
+            self._fix_running = True
+            self.fix_btn.set_sensitive(False)
+            self.fix_btn.set_label("Fixing...")
+            threading.Thread(target=self._run_fix, args=(cmd,), daemon=True).start()
+
+        def _run_fix(self, cmd: List[str]) -> None:
+            ok = False
+            message = ""
+            try:
+                result = subprocess.run(cmd, capture_output=True, text=True)
+                ok = result.returncode == 0
+                message = (result.stdout or "") + (result.stderr or "")
+            except Exception as exc:  # pragma: no cover - depends on the desktop
+                message = str(exc)
+            GLib.idle_add(self.after_fix, ok, message.strip())
+
+        def after_fix(self, ok: bool, message: str) -> bool:
+            self._fix_running = False
+            self.fix_btn.set_sensitive(True)
+            self.fix_btn.set_label("Fix access")
+            self.append_log(
+                "--- fix access: %s ---" % (message or ("ok" if ok else "failed"))
+            )
+            reason = check_uinput()
+            if reason is None:
+                self.hide_problem()
+                self.start_server()
+            elif ok:
+                self.show_problem(
+                    reason,
+                    "Please restart the computer, then open this app again.",
+                )
+            else:
+                self.show_problem(
+                    reason,
+                    "The password was cancelled or the fix failed. "
+                    "Click Fix access and try again.",
+                )
+            self.refresh_state()
+            return False
+
+        # -- window close --------------------------------------------------
+        def on_delete(self, _widget, _event) -> bool:
+            proc = self.proc
+            self.proc = None
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            Gtk.main_quit()
+            return False
+
+    def main() -> int:
+        win = AppWindow()
+        win.show_all()
+        win.warn_box.hide()
+        Gtk.main()
+        return 0
+
+else:  # pragma: no cover - GTK is missing on this machine
+
+    def main() -> int:
+        print(
+            "Remote Gamepad app needs GTK 3 (python3-gi, gir1.2-gtk-3.0).\n"
+            "Install it with: sudo apt install python3-gi gir1.2-gtk-3.0",
+            file=sys.stderr,
+        )
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

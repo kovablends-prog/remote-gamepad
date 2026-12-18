@@ -8,7 +8,7 @@ if [ -d /etc/modules-load.d ]; then
     echo "uinput" > /etc/modules-load.d/remotegamepad.conf
 fi
 
-# 2. Reload udev rules so /dev/uinput is group input, mode 0660.
+# 2. Reload udev rules so /dev/uinput is group input, mode 0660, with uaccess.
 if command -v udevadm >/dev/null 2>&1; then
     udevadm control --reload-rules >/dev/null 2>&1 || true
     udevadm trigger --name-match=uinput >/dev/null 2>&1 || true
@@ -31,6 +31,14 @@ if getent group input >/dev/null 2>&1; then
     done
 fi
 
-echo "Remote Gamepad installed. Start it from the application menu (Remote Gamepad Server)"
-echo "or run: remotegamepad-server"
+# 4. Give users access now, without a logout (ACL on the device node).
+if [ -e /dev/uinput ]; then
+    for user in $(awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /etc/passwd); do
+        if command -v setfacl >/dev/null 2>&1; then
+            setfacl -m "u:${user}:rw" /dev/uinput >/dev/null 2>&1 || true
+        fi
+    done
+fi
+
+echo "Remote Gamepad installed. Open 'Remote Gamepad' from the application menu."
 exit 0

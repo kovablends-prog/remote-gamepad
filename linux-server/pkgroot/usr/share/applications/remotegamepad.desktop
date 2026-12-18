@@ -1,12 +1,12 @@
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=Remote Gamepad Server
-GenericName=Virtual Gamepad Receiver
+Name=Remote Gamepad
+GenericName=Wireless Gamepad Receiver
 Comment=Use your phone as a wireless Xbox 360 gamepad
-Exec=/usr/bin/remotegamepad-server
+Exec=/usr/bin/remotegamepad-app
 Icon=input-gaming
-Terminal=true
+Terminal=false
 Categories=Game;Utility;
 Keywords=gamepad;controller;remote;uinput;xbox;steam;
 StartupNotify=false

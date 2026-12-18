@@ -22,6 +22,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER_PATH = os.path.join(os.path.dirname(HERE), "remotegamepad-server")
+APP_PATH = os.path.join(os.path.dirname(HERE), "remotegamepad-app")
 
 
 def build_fake_ecodes():
@@ -90,6 +91,20 @@ def load_server_module():
 
 
 S = load_server_module()
+
+
+def load_app_module():
+    """Load the GTK app file without GTK (it only imports gi when available)."""
+    from importlib.machinery import SourceFileLoader
+    loader = SourceFileLoader("remotegamepad_app", APP_PATH)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = module
+    loader.exec_module(module)
+    return module
+
+
+A = load_app_module()
 
 
 def make_gamepad(**kwargs):
@@ -345,6 +360,45 @@ class ServerIntegrationTests(unittest.TestCase):
         time.sleep(0.1)
         self.assertIsNotNone(self.server.client)
         self.assertEqual(len(self.gamepad.ui.writes), writes_before)
+
+
+class AppLogicTests(unittest.TestCase):
+    """The desktop app turns server output lines into GUI state."""
+
+    def test_state_tracks_address_connect_disconnect(self):
+        state = A.new_state()
+        A.update_state_from_line(
+            state, "PC address: 192.168.1.20   (phone: auto-discover, or enter this IP)")
+        self.assertEqual(state["ips"], ["192.168.1.20"])
+        A.update_state_from_line(
+            state, "PC 192.168.1.20 | UDP 5555 | waiting for controller (discovery UDP 5556) | rumble ctrl UDP 5557 | Ctrl+C to quit")
+        self.assertFalse(state["connected"])
+        A.update_state_from_line(
+            state, "PC 192.168.1.20 | UDP 5555 | CONNECTED 192.168.1.50:41234  60 pkt/s  last packet 3 ms ago | rumble ctrl UDP 5557")
+        self.assertTrue(state["connected"])
+        self.assertEqual(state["addr"], "192.168.1.50")
+        self.assertEqual(state["rate"], 60)
+        A.update_state_from_line(
+            state, "[Remote Gamepad] Disconnected: 192.168.1.50:41234 timed out (500 ms). Axes centered, buttons released.")
+        self.assertFalse(state["connected"])
+        self.assertEqual(state["rate"], 0)
+
+    def test_state_detects_permission_error(self):
+        state = A.new_state()
+        A.update_state_from_line(
+            state, 'evdev.uinput.UInputError: "/dev/uinput" cannot be opened for writing')
+        self.assertEqual(state["problem"], "permission")
+        state = A.new_state()
+        A.update_state_from_line(
+            state, "Remote Gamepad needs python3-evdev.")
+        self.assertEqual(state["problem"], "evdev")
+
+    def test_state_keeps_only_recent_log_lines(self):
+        state = A.new_state()
+        for i in range(350):
+            A.update_state_from_line(state, "line %d" % i)
+        self.assertEqual(len(state["lines"]), 300)
+        self.assertEqual(state["lines"][-1], "line 349")
 
 
 if __name__ == "__main__":

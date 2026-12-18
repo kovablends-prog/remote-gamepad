@@ -3,7 +3,7 @@
 Turn your phone into a low-latency wireless gamepad for a Linux Mint PC.
 
 - **`mobile_app/`** – Flutter app (Android + iOS), landscape locked, dark high-contrast UI, 5 preset controller layouts, tilt/gyro input, custom layout editor, sensor calibration and hardware controller passthrough. The phone sends UDP packets at 60, 90 or 120 Hz.
-- **`linux-server/`** – Python receiver that creates a virtual **Xbox 360 gamepad** with Linux `uinput` (`python3-evdev`). It is packaged as an installable `.deb` (`remotegamepad_1.0.0_all.deb`).
+- **`linux-server/`** – Python receiver that creates a virtual **Xbox 360 gamepad** with Linux `uinput` (`python3-evdev`), plus a GTK desktop app window (**Remote Gamepad**) that starts it for you. It is packaged as an installable `.deb` (`remotegamepad_1.1.0_all.deb`).
 - **`.github/workflows/build-apk.yml`** – GitHub Actions workflow that analyzes and tests the app, regenerates the standard Android/iOS scaffolding, builds the release APK and the Linux `.deb`, and publishes both as a GitHub Release.
 
 ```
@@ -39,8 +39,10 @@ phone (Flutter)                           PC (Linux Mint)
 │   └── pubspec.yaml
 └── linux-server/
     ├── remotegamepad-server            # Python receiver (installs to /usr/bin)
-    ├── build-deb.sh                    # builds remotegamepad_1.0.0_all.deb
-    ├── remotegamepad_1.0.0_all.deb     # built package
+    ├── remotegamepad-app               # GTK desktop app (installs to /usr/bin)
+    ├── remotegamepad-fix-permission    # root helper for the "Fix access" button
+    ├── build-deb.sh                    # builds remotegamepad_1.1.0_all.deb
+    ├── remotegamepad_1.1.0_all.deb     # built package
     ├── tests/test_server.py            # protocol + uinput mapping + UDP tests
     └── pkgroot/
         ├── DEBIAN/control, postinst, prerm, postrm
@@ -52,26 +54,34 @@ phone (Flutter)                           PC (Linux Mint)
 
 ## 1. Install the receiver on Linux Mint (`.deb`)
 
-The package is already built at `linux-server/remotegamepad_1.0.0_all.deb`.
+The package is already built at `linux-server/remotegamepad_1.1.0_all.deb`.
 Copy it to your Mint laptop, then run:
 
 ```bash
-sudo apt install ./remotegamepad_1.0.0_all.deb
+sudo apt install ./remotegamepad_1.1.0_all.deb
 ```
 
-`apt` pulls in `python3` and `python3-evdev` and runs the post-install script, which:
+`apt` pulls in `python3`, `python3-evdev`, `python3-gi` and `gir1.2-gtk-3.0` and runs the post-install script, which:
 
 - loads the `uinput` kernel module and adds it to `/etc/modules-load.d/remotegamepad.conf`,
-- installs `/etc/udev/rules.d/99-remotegamepad-uinput.rules` and reloads udev, so `/dev/uinput` is `root:input` mode `0660`,
-- adds your desktop users (UID 1000–59999) to the `input` group.
+- installs `/etc/udev/rules.d/99-remotegamepad-uinput.rules` and reloads udev, so `/dev/uinput` is `root:input` mode `0660` and tagged `uaccess` (the active desktop user gets access without a logout),
+- adds your desktop users (UID 1000–59999) to the `input` group and gives them a write ACL on `/dev/uinput` right away.
 
-**Log out and back in** (or reboot) so the new `input` group membership applies. You can do the group step yourself if you prefer:
+### Open the app
+
+Open **Remote Gamepad** from the Linux Mint application menu. You do not need a terminal. The window:
+
+- starts the receiver when it opens, and has a **Start server** / **Stop server** button,
+- shows the **PC address** to type in the phone app,
+- shows **Waiting for phone** or **Phone connected** (with packet rate) and a **Test rumble** button,
+- shows the server messages at the bottom,
+- if it cannot write to `/dev/uinput`, shows a red banner with a **Fix access** button. Click it and type your admin password once. The app then starts the receiver by itself.
+
+You can still run `remotegamepad-server` in a terminal if you prefer. If a terminal still says `"/dev/uinput" cannot be opened for writing`, do a full **Log Out** and log in again (or click **Fix access** in the app):
 
 ```bash
-sudo usermod -aG input "$USER"
-newgrp input          # applies to the current terminal only
-id -nG | grep -w input
-ls -l /dev/uinput     # should show: crw-rw---- root input
+sudo usermod -aG input "$USER"   # group change needs a new login
+ls -l /dev/uinput                # should show: crw-rw---- root input
 ```
 
 If `/dev/uinput` does not exist after install:
@@ -82,9 +92,7 @@ sudo modprobe uinput
 sudo apt install "linux-modules-extra-$(uname -r)"
 ```
 
-### Run the receiver
-
-From the Linux Mint application menu open **Remote Gamepad Server**, or run:
+### Run the receiver from a terminal (optional)
 
 ```bash
 remotegamepad-server
@@ -110,11 +118,11 @@ sudo apt remove remotegamepad
 
 ```bash
 cd linux-server
-./build-deb.sh                 # writes ./remotegamepad_1.0.0_all.deb
+./build-deb.sh                 # writes ./remotegamepad_1.1.0_all.deb
 ./build-deb.sh /tmp/out        # or write it to another folder
 ```
 
-Package metadata: `Depends: python3, python3-evdev, udev`, `Architecture: all`, `Version: 1.0.0`. It is built with `dpkg-deb --root-owner-group --build`; the virtual gamepad is created as **Microsoft X-Box 360 pad** (`vendor 0x045e`, `product 0x028e`, `bustype USB`).
+Package metadata: `Depends: python3, python3-evdev, udev, python3-gi, gir1.2-gtk-3.0`, `Architecture: all`, `Version: 1.1.0`. It is built with `dpkg-deb --root-owner-group --build`; the virtual gamepad is created as **Microsoft X-Box 360 pad** (`vendor 0x045e`, `product 0x028e`, `bustype USB`).
 
 ---
 
@@ -126,7 +134,7 @@ Every push to `main` (and every manual run of the workflow) builds the release A
 
 **https://github.com/kovablends-prog/remote-gamepad/releases/latest**
 
-Download `RemoteGamepad-latest.apk` (and `remotegamepad_1.0.0_all.deb`), allow "Install unknown apps" for your browser/file manager, and install it. Android 6.0 or newer is required.
+Download `RemoteGamepad-latest.apk` (and `remotegamepad_1.1.0_all.deb`), allow "Install unknown apps" for your browser/file manager, and install it. Android 6.0 or newer is required.
 
 The repository stores the hand-written sources and build configs. The workflow runs `flutter create --org com.remotegamepad --project-name remote_gamepad --platforms android,ios .` to regenerate the standard platform boilerplate (Gradle wrapper, launcher icons, iOS Runner project, styles) before building. The full generated `android/` and `ios/` folders are kept in the workspace copy of `mobile_app/`.
 
@@ -165,7 +173,7 @@ flutter run -d <ios-device> --release
 ### Connect the phone to the PC
 
 1. Put the phone and the PC on the **same Wi-Fi network** (disable "AP isolation" / guest-network client isolation on the router).
-2. Start `remotegamepad-server` on the PC and open the app.
+2. Open **Remote Gamepad** on the PC (or run `remotegamepad-server`) and open the app on the phone.
 3. The status pill at the top edge shows `Searching…` → `Connected · 12 ms`. That means auto-discovery (UDP 5556 broadcast ping/pong) found the PC and the server is echoing latency probes.
 4. If auto-discovery is blocked: tap the status pill, type the PC address printed by the server (for example `192.168.1.20`) and press **Connect**. Tap **Auto-discover** to go back.
 5. Allow UDP ports 5555 and 5556 in your firewall if Mint asks (`sudo ufw allow 5555/udp && sudo ufw allow 5556/udp`).
@@ -313,8 +321,9 @@ rumble packet (PC → phone), 6 bytes: struct "<HHH"
 ## Tests
 
 ```bash
-# Linux receiver: 18 tests (packet math, deadzone, tilt blend, uinput mapping,
-# reset behavior, discovery ping/pong, UDP data, timeout reset, rumble forwarding)
+# Linux receiver: 21 tests (packet math, deadzone, tilt blend, uinput mapping,
+# reset behavior, discovery ping/pong, UDP data, timeout reset, rumble forwarding,
+# desktop app status parsing)
 cd linux-server && python3 -m unittest discover -s tests -v
 
 # Flutter app: protocol, discovery parsing, profile layout integrity, layout JSON
@@ -325,7 +334,7 @@ The Python tests inject a fake `evdev` module, so they run without `/dev/uinput`
 
 ## Notes and limits
 
-- The `.deb` is built and inspected here, but this cloud workspace is not your Mint laptop: it has no `/dev/uinput` and cannot install anything on your machine. Run the one-line `sudo apt install ./remotegamepad_1.0.0_all.deb` above on your laptop.
+- The `.deb` is built and inspected here, but this cloud workspace is not your Mint laptop: it has no `/dev/uinput` or GTK and cannot install anything on your machine. Run the one-line `sudo apt install ./remotegamepad_1.1.0_all.deb` above on your laptop, then open **Remote Gamepad** from the menu.
 - The APK is debug-key signed (installs normally, not intended for Play Store upload).
 - `tilt` mapping can differ between phones (landscape orientation and sensor sign); use **Recenter tilt** and the **Invert X/Y** switches if steering or pitch feels reversed.
 - Reverse rumble is a working test channel (UDP 5557 / `--test-rumble`), not a forwarder of game force-feedback uploads from uinput.

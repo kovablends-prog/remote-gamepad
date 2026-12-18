@@ -1,0 +1,58 @@
+#!/bin/sh
+# remotegamepad-fix-permission: give the desktop user access to /dev/uinput.
+# The app runs this with pkexec, so it asks for the admin password once.
+set -e
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "This script must run as root." >&2
+    exit 1
+fi
+
+uid="${PKEXEC_UID:-${SUDO_UID:-}}"
+user=""
+if [ -n "$uid" ]; then
+    user="$(getent passwd "$uid" 2>/dev/null | cut -d: -f1)"
+fi
+if [ -z "$user" ]; then
+    user="$(awk -F: '$3 >= 1000 && $3 < 60000 { print $1; exit }' /etc/passwd)"
+fi
+
+# 1. Load the uinput kernel module now and at every boot.
+modprobe uinput >/dev/null 2>&1 || true
+if [ -d /etc/modules-load.d ]; then
+    echo "uinput" > /etc/modules-load.d/remotegamepad.conf
+fi
+
+# 2. Install the udev rule: group input plus uaccess for the desktop user.
+mkdir -p /etc/udev/rules.d
+cat > /etc/udev/rules.d/99-remotegamepad-uinput.rules <<'EOF'
+# Remote Gamepad: let the desktop user create virtual gamepads through /dev/uinput.
+KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="input", TAG+="uaccess", OPTIONS+="static_node=uinput"
+EOF
+
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules >/dev/null 2>&1 || true
+    udevadm trigger --name-match=uinput >/dev/null 2>&1 || true
+    udevadm settle >/dev/null 2>&1 || true
+fi
+
+# 3. Add the user to the input group (works after the next login).
+if [ -n "$user" ]; then
+    if command -v usermod >/dev/null 2>&1; then
+        usermod -aG input "$user" >/dev/null 2>&1 || true
+    elif command -v adduser >/dev/null 2>&1; then
+        adduser "$user" input >/dev/null 2>&1 || true
+    fi
+fi
+
+# 4. Give the user access now, without a logout (ACL on the device node).
+if [ -e /dev/uinput ]; then
+    chown root:input /dev/uinput >/dev/null 2>&1 || true
+    chmod 0660 /dev/uinput >/dev/null 2>&1 || true
+    if [ -n "$user" ] && command -v setfacl >/dev/null 2>&1; then
+        setfacl -m "u:${user}:rw" /dev/uinput >/dev/null 2>&1 || true
+    fi
+fi
+
+echo "Access fixed for user: ${user:-unknown}"
+exit 0

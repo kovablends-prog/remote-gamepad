@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Build remotegamepad_1.0.0_all.deb (architecture: all).
+# Build remotegamepad_1.1.0_all.deb (architecture: all).
 # Usage: ./build-deb.sh [output-directory]
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PACKAGE="remotegamepad"
-VERSION="1.0.0"
+VERSION="1.1.0"
 ARCH="all"
 OUT_DIR="${1:-$HERE}"
 BUILD_DIR="$HERE/build/${PACKAGE}_${VERSION}_${ARCH}"
@@ -25,15 +25,30 @@ cp -a "$HERE/pkgroot/." "$BUILD_DIR/"
 install -d -m 0755 "$BUILD_DIR/usr/bin"
 install -m 0755 "$HERE/remotegamepad-server" "$BUILD_DIR/usr/bin/remotegamepad-server"
 
+# GTK desktop app -> /usr/bin/remotegamepad-app (executable).
+install -m 0755 "$HERE/remotegamepad-app" "$BUILD_DIR/usr/bin/remotegamepad-app"
+
+# Root helper for the "Fix access" button -> /usr/lib/remotegamepad/fix-permission.
+install -d -m 0755 "$BUILD_DIR/usr/lib/remotegamepad"
+install -m 0755 "$HERE/remotegamepad-fix-permission" \
+    "$BUILD_DIR/usr/lib/remotegamepad/fix-permission"
+
 # Fix ownership/permissions inside the package.
 find "$BUILD_DIR" -type d -exec chmod 0755 {} +
 find "$BUILD_DIR" -type f -exec chmod 0644 {} +
-chmod 0755 "$BUILD_DIR/usr/bin/remotegamepad-server" "$BUILD_DIR/DEBIAN/postinst" "$BUILD_DIR/DEBIAN/prerm" "$BUILD_DIR/DEBIAN/postrm"
+chmod 0755 "$BUILD_DIR/usr/bin/remotegamepad-server" \
+    "$BUILD_DIR/usr/bin/remotegamepad-app" \
+    "$BUILD_DIR/usr/lib/remotegamepad/fix-permission" \
+    "$BUILD_DIR/DEBIAN/postinst" "$BUILD_DIR/DEBIAN/prerm" "$BUILD_DIR/DEBIAN/postrm"
 chmod 0644 "$BUILD_DIR/DEBIAN/control"
 
-# The server file must ship without a .py suffix but byte-compile cleanly.
-python3 -m py_compile "$HERE/remotegamepad-server" || {
-    echo "error: remotegamepad-server has Python syntax errors" >&2
+# The server and app files ship without a .py suffix but must compile cleanly.
+python3 -m py_compile "$HERE/remotegamepad-server" "$HERE/remotegamepad-app" || {
+    echo "error: remotegamepad-server or remotegamepad-app has Python syntax errors" >&2
+    exit 1
+}
+sh -n "$HERE/remotegamepad-fix-permission" || {
+    echo "error: remotegamepad-fix-permission has shell syntax errors" >&2
     exit 1
 }
 rm -rf "$HERE/__pycache__"

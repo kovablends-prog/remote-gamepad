@@ -57,15 +57,15 @@ jobs:
         run: |
           python3 -m unittest discover -s linux-server/tests -v
           chmod +x linux-server/build-deb.sh
-          (cd linux-server && ./build-deb.sh)
-          ls -lh linux-server/*.deb
+          ./linux-server/build-deb.sh
+          ls -lh linux-server/remotegamepad_1.1.0_all.deb
 
       - name: Collect artifacts
         run: |
           mkdir -p dist
           cp mobile_app/build/app/outputs/flutter-apk/app-release.apk "dist/RemoteGamepad-1.0.0-build.${{ github.run_number }}.apk"
           cp mobile_app/build/app/outputs/flutter-apk/app-release.apk "dist/RemoteGamepad-latest.apk"
-          cp linux-server/remotegamepad_1.0.0_all.deb dist/
+          cp linux-server/remotegamepad_1.1.0_all.deb dist/
           ls -lh dist
 
       - name: Upload artifacts
@@ -86,7 +86,8 @@ jobs:
 
             - **RemoteGamepad-latest.apk** – Android app. Install it on your phone
               (allow "Install unknown apps" for your browser or file manager).
-            - **remotegamepad_1.0.0_all.deb** – Linux Mint receiver
-              (`sudo apt install ./remotegamepad_1.0.0_all.deb`).
+            - **remotegamepad_1.1.0_all.deb** – Linux Mint receiver with desktop app
+              (`sudo apt install ./remotegamepad_1.1.0_all.deb`, then open
+              **Remote Gamepad** from the application menu).
           files: dist/*
           make_latest: true

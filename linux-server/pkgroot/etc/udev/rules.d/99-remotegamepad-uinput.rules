@@ -1,3 +1,3 @@
-# Remote Gamepad: let users in the "input" group create virtual gamepads
+# Remote Gamepad: let the desktop user create virtual gamepads
 # through /dev/uinput without sudo.
-KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"
+KERNEL=="uinput", SUBSYSTEM=="misc", MODE="0660", GROUP="input", TAG+="uaccess", OPTIONS+="static_node=uinput"

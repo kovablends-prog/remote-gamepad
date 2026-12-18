@@ -1,10 +1,10 @@
 Package: remotegamepad
-Version: 1.0.0
+Version: 1.1.0
 Section: utils
 Priority: optional
 Architecture: all
-Depends: python3, python3-evdev, udev
-Installed-Size: 96
+Depends: python3, python3-evdev, udev, python3-gi, gir1.2-gtk-3.0
+Installed-Size: 120
 Maintainer: Remote Gamepad <kovablends@gmail.com>
 Homepage: https://github.com/kovablends-prog/remote-gamepad
 Description: Remote Gamepad receiver for Linux Mint
@@ -12,6 +12,7 @@ Description: Remote Gamepad receiver for Linux Mint
  controller packets over UDP and creates a virtual Xbox 360 gamepad with
  Linux uinput, so games, Steam and emulators see a real controller.
  .
- Features: 60-120 Hz wireless input, UDP auto-discovery on the local
- network, analog sticks and triggers, tilt blending, rumble test channel
- and automatic axis reset when the phone disconnects.
+ Features: desktop app window (start, PC address, connection status,
+ rumble test), 60-120 Hz wireless input, UDP auto-discovery on the local
+ network, analog sticks and triggers, tilt blending, and automatic axis
+ reset when the phone disconnects.
