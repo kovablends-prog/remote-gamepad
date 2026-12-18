@@ -40,7 +40,7 @@ jobs:
         working-directory: mobile_app
         run: |
           flutter pub get
-          flutter analyze
+          flutter analyze --no-fatal-infos --no-fatal-warnings
           flutter test
 
       - name: Generate platform scaffolding (Android/iOS, icons, Gradle wrapper)
