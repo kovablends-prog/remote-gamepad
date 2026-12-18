@@ -1,0 +1,91 @@
+name: Build release APK and .deb
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'mobile_app/**'
+      - 'linux-server/**'
+      - '.github/workflows/build-apk.yml'
+  pull_request:
+    paths:
+      - 'mobile_app/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build APK and Linux package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter 3.50.3
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.3'
+          channel: stable
+          cache: true
+
+      - name: Flutter dependencies, analyze and tests
+        working-directory: mobile_app
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+      - name: Generate platform scaffolding (Android/iOS, icons, Gradle wrapper)
+        working-directory: mobile_app
+        run: |
+          flutter create --org com.remotegamepad --project-name remote_gamepad --platforms android,ios .
+          rm -f test/widget_test.dart
+
+      - name: Build release APK
+        working-directory: mobile_app
+        run: flutter build apk --release
+
+      - name: Test and build the Linux .deb package
+        run: |
+          python3 -m unittest discover -s linux-server/tests -v
+          chmod +x linux-server/build-deb.sh
+          ls -lh linux-server/*.deb
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p dist
+          cp mobile_app/build/app/outputs/flutter-apk/app-release.apk "dist/RemoteGamepad-1.0.0-build.${{ github.run_number }}.apk"
+          cp mobile_app/build/app/outputs/flutter-apk/app-release.apk "dist/RemoteGamepad-latest.apk"
+          cp linux-server/remotegamepad_1.0.0_all.deb dist/
+          ls -lh dist
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: RemoteGamepad-build-${{ github.run_number }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0-build.${{ github.run_number }}
+          name: Remote Gamepad v1.0.0 (build ${{ github.run_number }})
+          body: |
+            Automatic release built from commit ${{ github.sha }}.
+
+            - **RemoteGamepad-latest.apk** – Android app. Install it on your phone
+              (allow "Install unknown apps" for your browser or file manager).
+            - **remotegamepad_1.0.0_all.deb** – Linux Mint receiver
+              (`sudo apt install ./remotegamepad_1.0.0_all.deb`).
+          files: dist/*
+          make_latest: true
