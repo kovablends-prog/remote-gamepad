@@ -291,21 +291,36 @@ class ServerIntegrationTests(unittest.TestCase):
         self.data_port = free_udp_port()
         self.disc_port = free_udp_port()
         self.ctrl_port = free_udp_port()
-        self.gamepad = make_gamepad()
+        self.created = []
+
+        def factory(slot, name):
+            gp = S.VirtualGamepad(
+                name=name, uinput_factory=FakeUInput,
+                ecodes=S.load_evdev()[0], abs_info_cls=FakeAbsInfo)
+            self.created.append((slot, gp))
+            return gp
+
         self.server = S.RemoteGamepadServer(
-            self.gamepad, data_port=self.data_port, discovery_port=self.disc_port,
+            factory, data_port=self.data_port, discovery_port=self.disc_port,
             control_port=self.ctrl_port, beacon=False, name="test-pc")
         self.thread = threading.Thread(target=self.server.run, daemon=True)
         self.thread.start()
         time.sleep(0.15)
-        self.phone = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.phone.bind(("127.0.0.1", 0))
-        self.phone.settimeout(2.0)
+        self.phones = []
+        self.phone = self._new_phone()
+
+    def _new_phone(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.settimeout(2.0)
+        self.phones.append(sock)
+        return sock
 
     def tearDown(self):
         self.server.running = False
         self.thread.join(timeout=3.0)
-        self.phone.close()
+        for sock in self.phones:
+            sock.close()
         for sock in (self.server.data_sock, self.server.disc_sock, self.server.ctrl_sock):
             try:
                 sock.close()
@@ -329,7 +344,7 @@ class ServerIntegrationTests(unittest.TestCase):
         self.phone.sendto(b"RGPING", ("127.0.0.1", self.data_port))
         data, _ = self.phone.recvfrom(2048)
         self.assertTrue(data.startswith(b"RGPONG "))
-        self.assertIsNone(self.server.client)  # pings do not count as a connection
+        self.assertEqual(self.server.sessions, {})  # pings do not count as a connection
 
     def test_data_packets_drive_gamepad_and_rumble_returns(self):
         state = S.GamepadState(buttons=1 << S.BTN_A, lx=32767, rt=200)
@@ -337,10 +352,12 @@ class ServerIntegrationTests(unittest.TestCase):
             self.phone.sendto(S.encode_packet(state), ("127.0.0.1", self.data_port))
         time.sleep(0.2)
         e = S.load_evdev()[0]
-        self.assertEqual(self.server.client[0], "127.0.0.1")
-        self.assertGreaterEqual(self.server.packet_count, 1)
-        self.assertIn((e.EV_ABS, e.ABS_X, 32767), self.gamepad.ui.writes[-1][0])
-        self.assertIn((e.EV_ABS, e.ABS_RZ, 200), self.gamepad.ui.writes[-1][0])
+        self.assertEqual(len(self.server.sessions), 1)
+        session = next(iter(self.server.sessions.values()))
+        self.assertEqual(session.slot, 1)
+        self.assertGreaterEqual(session.packet_count, 1)
+        self.assertIn((e.EV_ABS, e.ABS_X, 32767), self.server.devices[1].ui.writes[-1][0])
+        self.assertIn((e.EV_ABS, e.ABS_RZ, 200), self.server.devices[1].ui.writes[-1][0])
 
         # Local rumble control channel forwards a 6-byte packet to the phone.
         ctrl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -353,29 +370,77 @@ class ServerIntegrationTests(unittest.TestCase):
         state = S.GamepadState(buttons=(1 << S.BTN_A) | (1 << S.BTN_DPAD_LEFT), lx=30000, lt=255)
         self.phone.sendto(S.encode_packet(state), ("127.0.0.1", self.data_port))
         time.sleep(0.2)
-        self.assertIsNotNone(self.server.client)
+        self.assertEqual(len(self.server.sessions), 1)
         time.sleep(0.75)  # > 500 ms
-        self.assertIsNone(self.server.client)
+        self.assertEqual(self.server.sessions, {})
         e = S.load_evdev()[0]
-        events, _ = self.gamepad.ui.writes[-1]
+        events, _ = self.server.devices[1].ui.writes[-1]
         self.assertIn((e.EV_ABS, e.ABS_X, 0), events)
         self.assertIn((e.EV_ABS, e.ABS_Z, 0), events)
         self.assertIn((e.EV_KEY, e.BTN_SOUTH, 0), events)
         self.assertIn((e.EV_KEY, e.BTN_DPAD_LEFT, 0), events)
 
     def test_does_not_connect_for_garbage(self):
-        writes_before = len(self.gamepad.ui.writes)
         self.phone.sendto(b"hello", ("127.0.0.1", self.data_port))
         self.phone.sendto(b"\x00" * 5, ("127.0.0.1", self.data_port))
         time.sleep(0.1)
-        self.assertIsNone(self.server.client)
-        self.assertEqual(len(self.gamepad.ui.writes), writes_before)
+        self.assertEqual(self.server.sessions, {})
+        self.assertEqual(self.server.devices, {})
         # A zero-filled 18-byte packet is a valid neutral state, so it connects
         # and produces no new events (all axes are already centered).
         self.phone.sendto(b"\x00" * 18, ("127.0.0.1", self.data_port))
         time.sleep(0.1)
-        self.assertIsNotNone(self.server.client)
-        self.assertEqual(len(self.gamepad.ui.writes), writes_before)
+        self.assertEqual(len(self.server.sessions), 1)
+        self.assertIn(1, self.server.devices)
+        e = S.load_evdev()[0]
+        for events, _syn in self.server.devices[1].ui.writes:
+            self.assertFalse(any(ev[0] == e.EV_KEY for ev in events))
+
+    def test_multiple_phones_get_independent_gamepads(self):
+        p2 = self._new_phone()
+        self.phone.sendto(S.encode_packet(S.GamepadState(buttons=1 << S.BTN_A)),
+                          ("127.0.0.1", self.data_port))
+        p2.sendto(S.encode_packet(S.GamepadState(buttons=1 << S.BTN_B)),
+                  ("127.0.0.1", self.data_port))
+        time.sleep(0.25)
+        self.assertEqual(len(self.server.sessions), 2)
+        self.assertEqual(sorted(self.server.devices), [1, 2])
+        self.assertIn("#2", self.server.devices[2].name)
+        e = S.load_evdev()[0]
+        writes1 = self.server.devices[1].ui.writes[-1][0]
+        writes2 = self.server.devices[2].ui.writes[-1][0]
+        self.assertIn((e.EV_KEY, e.BTN_SOUTH, 1), writes1)
+        self.assertNotIn((e.EV_KEY, e.BTN_EAST, 1), writes1)
+        self.assertIn((e.EV_KEY, e.BTN_EAST, 1), writes2)
+        self.assertNotIn((e.EV_KEY, e.BTN_SOUTH, 1), writes2)
+
+        # Rumble control without a slot goes to every connected phone.
+        ctrl = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        ctrl.sendto(b"RUMBLE 12000 45000 350", ("127.0.0.1", self.ctrl_port))
+        ctrl.close()
+        data1, _ = self.phone.recvfrom(2048)
+        data2, _ = p2.recvfrom(2048)
+        self.assertEqual(S.decode_rumble(data1), (12000, 45000, 350))
+        self.assertEqual(S.decode_rumble(data2), (12000, 45000, 350))
+
+    def test_eight_controllers_and_ninth_is_ignored(self):
+        phones = [self._new_phone() for _ in range(9)]
+        bits = [S.BTN_A, S.BTN_B, S.BTN_X, S.BTN_Y,
+                S.BTN_LB, S.BTN_RB, S.BTN_LT, S.BTN_RT, S.BTN_BACK]
+        for phone, bit in zip(phones[:8], bits[:8]):
+            phone.sendto(S.encode_packet(S.GamepadState(buttons=1 << bit)),
+                         ("127.0.0.1", self.data_port))
+        time.sleep(0.3)
+        self.assertEqual(len(self.server.sessions), 8)
+        self.assertEqual(sorted(self.server.devices), list(range(1, 9)))
+
+        ninth = phones[8]
+        ninth.sendto(S.encode_packet(S.GamepadState(buttons=1 << bits[8])),
+                     ("127.0.0.1", self.data_port))
+        time.sleep(0.15)
+        self.assertEqual(len(self.server.sessions), 8)
+        self.assertNotIn(ninth.getsockname(), self.server.sessions)
+        self.assertEqual(len(self.server.devices), 8)
 
 
 class AppLogicTests(unittest.TestCase):
@@ -415,6 +480,37 @@ class AppLogicTests(unittest.TestCase):
             A.update_state_from_line(state, "line %d" % i)
         self.assertEqual(len(state["lines"]), 300)
         self.assertEqual(state["lines"][-1], "line 349")
+
+    def test_state_tracks_multiple_controllers(self):
+        state = A.new_state()
+        A.update_state_from_line(
+            state, "[Remote Gamepad] Connected controller #1: 192.168.1.50:41234 (1/8)")
+        A.update_state_from_line(
+            state, "[Remote Gamepad] Connected controller #2: 192.168.1.51:41235 (2/8)")
+        self.assertTrue(state["connected"])
+        self.assertEqual(state["count"], 2)
+        self.assertEqual(state["controllers"], {1: "192.168.1.50", 2: "192.168.1.51"})
+        A.update_state_from_line(
+            state, "PC 192.168.1.20 | UDP 5555 | 2/8 controllers: #1 192.168.1.50:41234 60 pkt/s, "
+                   "#2 192.168.1.51:41235 58 pkt/s | rumble ctrl UDP 5557 | Ctrl+C to stop")
+        self.assertTrue(state["connected"])
+        self.assertEqual(state["count"], 2)
+        A.update_state_from_line(
+            state, "[Remote Gamepad] Disconnected controller #1: 192.168.1.50:41234 timed out (500 ms). Axes centered, buttons released.")
+        self.assertTrue(state["connected"])
+        self.assertEqual(state["count"], 1)
+        self.assertEqual(state["controllers"], {2: "192.168.1.51"})
+        A.update_state_from_line(
+            state, "[Remote Gamepad] Disconnected controller #2: 192.168.1.51:41235 timed out (500 ms). Axes centered, buttons released.")
+        self.assertFalse(state["connected"])
+        self.assertEqual(state["count"], 0)
+
+    def test_state_reads_zero_controller_status(self):
+        state = A.new_state()
+        A.update_state_from_line(
+            state, "PC 192.168.1.20 | UDP 5555 | 0/8 controllers - waiting (discovery UDP 5556) | rumble ctrl UDP 5557 | Ctrl+C to stop")
+        self.assertFalse(state["connected"])
+        self.assertEqual(state["count"], 0)
 
 
 if __name__ == "__main__":
