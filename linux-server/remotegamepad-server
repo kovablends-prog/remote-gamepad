@@ -43,6 +43,14 @@ BEACON_PREFIX = "RGPBCN "
 VIRTUAL_NAME = "Microsoft X-Box 360 pad (Remote Gamepad)"
 XBOX_VENDOR = 0x045E
 XBOX_PRODUCT = 0x028E
+MAX_CONTROLLERS = 8
+
+
+def controller_device_name(slot: int) -> str:
+    """Name for controller number 1..8 (slot 1 keeps the old name)."""
+    if slot == 1:
+        return VIRTUAL_NAME
+    return "%s #%d" % (VIRTUAL_NAME, slot)
 
 # Button bits in the uint32 bitmask (shared with the Flutter app).
 BTN_A = 0
@@ -419,14 +427,28 @@ class VirtualGamepad:
                 pass
 
 
-class RemoteGamepadServer:
-    """UDP server: receives phone packets, feeds uinput, handles discovery."""
+@dataclass
+class ControllerSession:
+    """One connected phone and the virtual controller it controls."""
 
-    def __init__(self, gamepad: VirtualGamepad, data_port: int = DATA_PORT,
+    addr: Tuple[str, int]
+    slot: int
+    connected_at: float
+    last_packet: float
+    packet_count: int = 0
+    rate_window_start: float = 0.0
+    rate_window_count: int = 0
+
+
+class RemoteGamepadServer:
+    """UDP server: receives phone packets, feeds up to 8 uinput gamepads."""
+
+    def __init__(self, gamepad_factory=None, data_port: int = DATA_PORT,
                  discovery_port: int = DISCOVERY_PORT, control_port: int = CONTROL_PORT,
                  discovery: bool = True, beacon: bool = True, verbose: bool = False,
-                 name: Optional[str] = None):
-        self.gamepad = gamepad
+                 name: Optional[str] = None, max_controllers: int = MAX_CONTROLLERS):
+        self.gamepad_factory = gamepad_factory or self._default_gamepad_factory
+        self.max_controllers = max(1, min(MAX_CONTROLLERS, int(max_controllers)))
         self.data_port = data_port
         self.discovery_port = discovery_port
         self.control_port = control_port
@@ -437,21 +459,29 @@ class RemoteGamepadServer:
         self.local_ips = get_local_ipv4_addresses()
         self.running = False
 
-        self.client: Optional[Tuple[str, int]] = None
-        self.last_packet = 0.0
-        self.connected_at = 0.0
-        self.packet_count = 0
-        self.packet_rate = 0.0
-        self._rate_window_start = time.monotonic()
-        self._rate_window_count = 0
+        # Active phone connections, keyed by phone UDP address.
+        self.sessions: Dict[Tuple[str, int], ControllerSession] = {}
+        # Slot number (1..8) -> phone address. Slots are stable per controller.
+        self._slots: Dict[int, Tuple[str, int]] = {}
+        # Virtual gamepads, created on demand and kept for the server lifetime.
+        self.devices: Dict[int, VirtualGamepad] = {}
         self._last_beacon = 0.0
         self._last_status = 0.0
         self._last_status_text = ""
-        self._last_ping_reply = 0.0
 
         self.data_sock = self._bind_udp(data_port)
         self.disc_sock = self._bind_udp(discovery_port, broadcast=True) if discovery else None
         self.ctrl_sock = self._bind_udp(control_port, local_only=True) if control_port else None
+
+    @staticmethod
+    def _default_gamepad_factory(slot: int, name: str) -> VirtualGamepad:
+        return VirtualGamepad(name=name)
+
+    def _free_slot(self) -> Optional[int]:
+        for slot in range(1, self.max_controllers + 1):
+            if slot not in self._slots:
+                return slot
+        return None
 
     @staticmethod
     def _bind_udp(port: int, broadcast: bool = False, local_only: bool = False) -> socket.socket:
@@ -505,44 +535,71 @@ class RemoteGamepadServer:
         except ValueError:
             return
 
-        is_new = self.client != addr
-        if is_new:
-            if self.client is not None:
-                self.gamepad.reset()
-            self.client = addr
-            self.connected_at = now
-            self.packet_count = 0
-            self._rate_window_start = now
-            self._rate_window_count = 0
-            self._log("Connected: %s:%d" % addr)
-        self.last_packet = now
-        self.packet_count += 1
-        self._rate_window_count += 1
-        self.gamepad.update(state)
+        session = self.sessions.get(addr)
+        if session is None:
+            slot = self._free_slot()
+            if slot is None:
+                if self.verbose:
+                    self._log("Ignored %s:%d: all %d controllers are in use" % (
+                        addr[0], addr[1], self.max_controllers))
+                return
+            gamepad = self.devices.get(slot)
+            if gamepad is None:
+                name = controller_device_name(slot)
+                gamepad = self.gamepad_factory(slot, name)
+                self.devices[slot] = gamepad
+            session = ControllerSession(
+                addr=addr, slot=slot, connected_at=now, last_packet=now,
+                rate_window_start=now,
+            )
+            self.sessions[addr] = session
+            self._slots[slot] = addr
+            self._log("Connected controller #%d: %s:%d (%d/%d)" % (
+                slot, addr[0], addr[1], len(self.sessions), self.max_controllers))
+        session.last_packet = now
+        session.packet_count += 1
+        session.rate_window_count += 1
+        self.devices[session.slot].update(state)
 
     def _handle_control(self, data: bytes) -> None:
         text = data.decode("utf-8", "replace").strip()
-        if text.upper().startswith("RUMBLE"):
-            parts = text.split()
+        parts = text.split()
+        if parts and parts[0].upper() == "RUMBLE":
             weak = int(parts[1]) if len(parts) > 1 else 30000
             strong = int(parts[2]) if len(parts) > 2 else 30000
             duration = int(parts[3]) if len(parts) > 3 else 300
-            self.send_rumble(weak, strong, duration)
+            slot = int(parts[4]) if len(parts) > 4 else None
+            self.send_rumble(weak, strong, duration, slot=slot)
         elif text.upper() == "STATUS":
             self._print_status(force=True)
 
-    def send_rumble(self, weak: int = 30000, strong: int = 30000, duration_ms: int = 300) -> bool:
-        """Send a rumble packet to the currently connected phone."""
-        if not self.client:
+    def send_rumble(self, weak: int = 30000, strong: int = 30000, duration_ms: int = 300,
+                    slot: Optional[int] = None) -> bool:
+        """Send a rumble packet to one controller, or to all when slot is None."""
+        if slot is not None:
+            addr = self._slots.get(slot)
+            targets = [addr] if addr else []
+        else:
+            targets = list(self.sessions.keys())
+        if not targets:
             self._log("Rumble skipped: no phone connected")
             return False
-        try:
-            self.data_sock.sendto(encode_rumble(weak, strong, duration_ms), self.client)
-            self._log("Rumble sent to %s:%d (weak=%d strong=%d %dms)" % (self.client[0], self.client[1], weak, strong, duration_ms))
-            return True
-        except OSError as exc:
-            self._log("Rumble send failed: %s" % exc)
-            return False
+        payload = encode_rumble(weak, strong, duration_ms)
+        sent = 0
+        for target in targets:
+            try:
+                self.data_sock.sendto(payload, target)
+                sent += 1
+            except OSError as exc:
+                self._log("Rumble send to %s:%d failed: %s" % (target[0], target[1], exc))
+        if sent:
+            if slot is not None:
+                self._log("Rumble sent to controller #%d (weak=%d strong=%d %dms)" % (
+                    slot, weak, strong, duration_ms))
+            else:
+                self._log("Rumble sent to %d controller(s) (weak=%d strong=%d %dms)" % (
+                    sent, weak, strong, duration_ms))
+        return sent > 0
 
     # -- main loop ---------------------------------------------------------
     def _log(self, message: str) -> None:
@@ -554,14 +611,19 @@ class RemoteGamepadServer:
 
     def _status_text(self, now: float) -> str:
         ips = ", ".join(self.local_ips) if self.local_ips else "no LAN address found"
-        if self.client:
-            age = now - self.last_packet
-            seconds = max(0.001, now - self._rate_window_start)
-            self.packet_rate = self._rate_window_count / seconds
-            link = "CONNECTED %s:%d  %.0f pkt/s  last packet %.0f ms ago" % (
-                self.client[0], self.client[1], self.packet_rate, age * 1000.0)
+        count = len(self.sessions)
+        if count:
+            parts = []
+            for session in sorted(self.sessions.values(), key=lambda s: s.slot):
+                elapsed = max(0.001, now - session.rate_window_start)
+                rate = session.rate_window_count / elapsed
+                parts.append("#%d %s:%d %.0f pkt/s" % (
+                    session.slot, session.addr[0], session.addr[1], rate))
+            link = "%d/%d controllers: %s" % (
+                count, self.max_controllers, ", ".join(parts))
         else:
-            link = "waiting for controller (discovery UDP %d)" % self.discovery_port
+            link = "0/%d controllers - waiting (discovery UDP %d)" % (
+                self.max_controllers, self.discovery_port)
         return "PC %s | UDP %d | %s | rumble ctrl UDP %d | Ctrl+C to stop" % (
             ips, self.data_port, link, self.control_port)
 
@@ -580,19 +642,21 @@ class RemoteGamepadServer:
         self._last_status_text = text
 
     def tick(self, now: float) -> None:
-        """Periodic work: refresh rate window, disconnect timeout, beacon, status."""
-        if self.client and now - self.last_packet > DISCONNECT_TIMEOUT:
-            self.gamepad.reset()
-            self._log("Disconnected: %s:%d timed out (%.0f ms). Axes centered, buttons released." % (
-                self.client[0], self.client[1], (now - self.last_packet) * 1000.0))
-            self.client = None
-            self.packet_rate = 0.0
-        # Roll the rate window even when no packets arrive so the rate drops to 0.
-        if now - self._rate_window_start >= 1.0:
-            elapsed = now - self._rate_window_start
-            self.packet_rate = self._rate_window_count / max(0.001, elapsed)
-            self._rate_window_start = now
-            self._rate_window_count = 0
+        """Periodic work: disconnect timeouts, rate windows, beacon, status."""
+        expired = [addr for addr, session in self.sessions.items()
+                   if now - session.last_packet > DISCONNECT_TIMEOUT]
+        for addr in expired:
+            session = self.sessions.pop(addr)
+            self._slots.pop(session.slot, None)
+            gamepad = self.devices.get(session.slot)
+            if gamepad is not None:
+                gamepad.reset()
+            self._log("Disconnected controller #%d: %s:%d timed out (%.0f ms). Axes centered, buttons released." % (
+                session.slot, addr[0], addr[1], (now - session.last_packet) * 1000.0))
+        for session in self.sessions.values():
+            if now - session.rate_window_start >= 1.0:
+                session.rate_window_start = now
+                session.rate_window_count = 0
         if self.disc_sock and self.beacon_enabled and now - self._last_beacon >= 2.0:
             self._last_beacon = now
             self._send_beacon()
@@ -601,9 +665,7 @@ class RemoteGamepadServer:
     def run(self) -> None:
         self.running = True
         print("Remote Gamepad server %s" % PROTOCOL_VERSION, flush=True)
-        print("Virtual gamepad: %s%s" % (
-            self.gamepad.name,
-            " (%s)" % self.gamepad.device_node() if self.gamepad.device_node() else ""), flush=True)
+        print("Virtual gamepads: up to %d x %s" % (self.max_controllers, VIRTUAL_NAME), flush=True)
         for ip in self.local_ips:
             print("PC address: %s   (phone: auto-discover, or enter this IP)" % ip, flush=True)
         print("Listening: data UDP %d, discovery UDP %d, rumble control UDP %d" % (
@@ -650,7 +712,11 @@ class RemoteGamepadServer:
         if sys.stdout.isatty():
             sys.stdout.write("\n")
         self._log("Stopping: centering axes and releasing buttons.")
-        self.gamepad.close()
+        for gamepad in self.devices.values():
+            gamepad.close()
+        self.devices.clear()
+        self.sessions.clear()
+        self._slots.clear()
         for sock in (self.data_sock, self.disc_sock, self.ctrl_sock):
             if sock is not None:
                 try:
@@ -671,6 +737,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tilt-blend", type=float, default=0.0, help="blend phone tilt into a stick, 0..1 (default 0 = off)")
     parser.add_argument("--tilt-target", choices=("rx_ry", "lx_ly"), default="rx_ry", help="stick that receives the tilt blend")
     parser.add_argument("--name", default=socket.gethostname(), help="name shown to the phone during discovery")
+    parser.add_argument("--max-controllers", type=int, default=MAX_CONTROLLERS,
+                        help="maximum phones connected at once, 1..8 (default 8)")
     parser.add_argument("--no-discovery", action="store_true", help="disable UDP discovery")
     parser.add_argument("--no-beacon", action="store_true", help="do not broadcast discovery beacons")
     parser.add_argument("--test-rumble", nargs=3, type=int, metavar=("WEAK", "STRONG", "MS"),
@@ -699,16 +767,24 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("--tilt-blend must be between 0 and 1", file=sys.stderr)
         return 2
 
-    gamepad = VirtualGamepad(deadzone=args.deadzone, trigger_deadzone=args.trigger_deadzone,
-                             tilt_blend=args.tilt_blend, tilt_target=args.tilt_target)
+    def _make_gamepad(slot: int, name: str) -> VirtualGamepad:
+        return VirtualGamepad(
+            name=name,
+            deadzone=args.deadzone,
+            trigger_deadzone=args.trigger_deadzone,
+            tilt_blend=args.tilt_blend,
+            tilt_target=args.tilt_target,
+        )
+
     server = RemoteGamepadServer(
-        gamepad,
+        _make_gamepad,
         data_port=args.port,
         discovery_port=args.discovery_port,
         control_port=args.control_port,
         discovery=not args.no_discovery,
         beacon=not args.no_beacon,
         name=args.name,
+        max_controllers=args.max_controllers,
     )
 
     def _stop(_signum, _frame):
@@ -720,7 +796,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.test_rumble:
         def _rumble_later():
             time.sleep(2.0)
-            while server.running and not server.client:
+            while server.running and not server.sessions:
                 time.sleep(0.1)
             if server.running:
                 server.send_rumble(*args.test_rumble)
