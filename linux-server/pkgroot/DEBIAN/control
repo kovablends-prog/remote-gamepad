@@ -1,5 +1,5 @@
 Package: remotegamepad
-Version: 1.1.0
+Version: 1.2.0
 Section: utils
 Priority: optional
 Architecture: all
@@ -13,6 +13,7 @@ Description: Remote Gamepad receiver for Linux Mint
  Linux uinput, so games, Steam and emulators see a real controller.
  .
  Features: desktop app window (start, PC address, connection status,
- rumble test), 60-120 Hz wireless input, UDP auto-discovery on the local
- network, analog sticks and triggers, tilt blending, and automatic axis
- reset when the phone disconnects.
+ rumble test), up to 8 phones connected at the same time (each phone is
+ a separate Xbox 360 controller), 60-120 Hz wireless input, UDP
+ auto-discovery on the local network, analog sticks and triggers, tilt
+ blending, and automatic axis reset when a phone disconnects.
