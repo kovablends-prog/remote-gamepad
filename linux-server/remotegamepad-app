@@ -26,6 +26,13 @@ RUMBLE_COMMAND = b"RUMBLE 15000 45000 400"
 
 ADDRESS_RE = re.compile(r"^PC address:\s*([0-9.]+)")
 CONNECTED_RE = re.compile(r"CONNECTED\s+([0-9.]+):\d+\s+(\d+)\s+pkt/s")
+CONTROLLER_CONNECTED_RE = re.compile(
+    r"^\[Remote Gamepad\] Connected controller #(\d+): ([0-9.]+):\d+ \((\d+)/(\d+)\)"
+)
+CONTROLLER_DISCONNECTED_RE = re.compile(
+    r"^\[Remote Gamepad\] Disconnected controller #(\d+): ([0-9.]+):\d+"
+)
+STATUS_COUNT_RE = re.compile(r"\b(\d+)/(\d+) controllers\b")
 
 try:
     import gi
@@ -58,6 +65,8 @@ def check_uinput() -> Optional[str]:
 def new_state() -> Dict[str, object]:
     return {
         "connected": False,
+        "count": 0,
+        "controllers": {},
         "ips": [],
         "addr": "",
         "rate": 0,
@@ -77,6 +86,23 @@ def update_state_from_line(state: Dict[str, object], line: str) -> None:
         ips: List[str] = state["ips"]  # type: ignore[assignment]
         if match.group(1) not in ips:
             ips.append(match.group(1))
+
+    controllers: Dict[int, str] = state["controllers"]  # type: ignore[assignment]
+    match = CONTROLLER_CONNECTED_RE.match(line)
+    if match:
+        controllers[int(match.group(1))] = match.group(2)
+        state["count"] = len(controllers)
+        state["connected"] = True
+    match = CONTROLLER_DISCONNECTED_RE.match(line)
+    if match:
+        controllers.pop(int(match.group(1)), None)
+        state["count"] = len(controllers)
+        state["connected"] = state["count"] > 0
+
+    match = STATUS_COUNT_RE.search(line)
+    if match:
+        state["count"] = int(match.group(1))
+        state["connected"] = state["count"] > 0
 
     if line.startswith("[Remote Gamepad] Connected:"):
         state["connected"] = True
@@ -182,7 +208,7 @@ if HAVE_GTK:
             title.set_xalign(0)
             title.get_style_context().add_class("title")
             subtitle = Gtk.Label(
-                label="Use your phone as an Xbox 360 gamepad on this PC."
+                label="Use up to 8 phones as Xbox 360 gamepads on this PC."
             )
             subtitle.set_xalign(0)
             subtitle.get_style_context().add_class("subtitle")
@@ -382,15 +408,30 @@ if HAVE_GTK:
             self.addr_label.set_text("  /  ".join(ips) if ips else "-")
 
             if connected and running:
-                addr = str(self.state.get("addr") or "phone")
-                rate = int(self.state.get("rate") or 0)
-                self.status_label.set_text("Phone connected")
-                if rate:
+                count = int(self.state.get("count") or 0)
+                if count <= 0:
+                    count = 1
+                controllers = dict(self.state.get("controllers") or {})
+                if count == 1:
+                    self.status_label.set_text("1 phone connected")
+                else:
+                    self.status_label.set_text("%d phones connected" % count)
+                if controllers:
+                    items = sorted(controllers.items())
                     self.detail_label.set_text(
-                        "Phone %s  -  %d packets each second." % (addr, rate)
+                        "Controllers: " + ", ".join(
+                            "#%d %s" % (slot, ip) for slot, ip in items
+                        )
                     )
                 else:
-                    self.detail_label.set_text("Phone %s." % addr)
+                    addr = str(self.state.get("addr") or "phone")
+                    rate = int(self.state.get("rate") or 0)
+                    if rate:
+                        self.detail_label.set_text(
+                            "Phone %s  -  %d packets each second." % (addr, rate)
+                        )
+                    else:
+                        self.detail_label.set_text("Phone %s." % addr)
                 _set_class(self.status_label, "status-ok", True)
                 _set_class(self.status_label, "status-wait", False)
                 _set_class(self.status_label, "status-off", False)
@@ -399,7 +440,8 @@ if HAVE_GTK:
                 self.status_label.set_text("Waiting for phone")
                 self.detail_label.set_text(
                     "Open the Remote Gamepad app on your phone. "
-                    "Keep the phone and this PC on the same Wi-Fi."
+                    "Up to 8 phones can connect at the same time. "
+                    "Keep the phones and this PC on the same Wi-Fi."
                 )
                 _set_class(self.status_label, "status-ok", False)
                 _set_class(self.status_label, "status-wait", True)
