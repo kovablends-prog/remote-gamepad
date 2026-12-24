@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Build remotegamepad_1.2.0_all.deb (architecture: all).
+# Build remotegamepad_1.2.1_all.deb (architecture: all).
 # Usage: ./build-deb.sh [output-directory]
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PACKAGE="remotegamepad"
-VERSION="1.2.0"
+VERSION="1.2.1"
 ARCH="all"
 OUT_DIR="${1:-$HERE}"
 BUILD_DIR="$HERE/build/${PACKAGE}_${VERSION}_${ARCH}"
